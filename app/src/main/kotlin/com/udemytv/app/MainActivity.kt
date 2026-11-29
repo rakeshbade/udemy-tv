@@ -3,12 +3,13 @@ package com.udemytv.app
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
-import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.graphics.Color
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -17,7 +18,6 @@ import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
-import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -25,12 +25,15 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.ByteArrayInputStream
 
 /**
  * TV-optimized single-activity WebView shell for Roku Udemy Business & global-login.
+ * Avoids direct references to API 23+/30+ framework classes so older Fire OS 5 (API 22)
+ * devices verify and launch cleanly without VerifyError/NoClassDefFoundError.
  */
 class MainActivity : Activity() {
 
@@ -42,40 +45,56 @@ class MainActivity : Activity() {
     private lateinit var menuPill: TextView
     private lateinit var cursorOverlay: CursorOverlayView
 
+    private var initialized = false
     private var popupWebView: WebView? = null
     private var customVideoView: View? = null
     private var customVideoCallback: WebChromeClient.CustomViewCallback? = null
 
     private var cleanupEnabled = true
     private var desktopFitViewport = true
+    private var overscanSafeMargin = true
     private var desktopUserAgent = true
     private var lastBackPressMs = 0L
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val hidePillRunnable = Runnable {
-        menuPill.animate().alpha(0.18f).setDuration(300L).start()
+        if (initialized) {
+            menuPill.animate().alpha(0.18f).setDuration(300L).start()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        enterImmersiveMode()
+        try {
+            val prefs = getPreferences(MODE_PRIVATE)
+            cleanupEnabled = prefs.getBoolean("cleanupEnabled", true)
+            desktopFitViewport = prefs.getBoolean("desktopFitViewport", true)
+            overscanSafeMargin = prefs.getBoolean("overscanSafeMargin", true)
+            desktopUserAgent = prefs.getBoolean("desktopUserAgent", true)
 
-        buildLayout()
-        configureCookies(webView)
-        configureWebView(webView, isPopup = false)
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            enterImmersiveMode()
 
-        val startUrl = intent?.dataString?.takeIf {
-            NavigationPolicy.classifyUrl(it) == NavigationPolicy.UrlAction.LOAD_IN_WEBVIEW
-        } ?: NavigationPolicy.ROKU_HOME_URL
+            buildLayout()
+            configureCookies(webView)
+            configureWebView(webView, isPopup = false)
+            initialized = true
 
-        webView.loadUrl(startUrl)
-        schedulePillFade()
+            val startUrl = intent?.dataString?.takeIf {
+                NavigationPolicy.classifyUrl(it) == NavigationPolicy.UrlAction.LOAD_IN_WEBVIEW
+            } ?: NavigationPolicy.ROKU_HOME_URL
+
+            webView.loadUrl(startUrl)
+            schedulePillFade()
+        } catch (t: Throwable) {
+            Log.e("UdemyTV", "Startup failure", t)
+            showStartupError(t)
+        }
     }
 
     override fun onResume() {
         super.onResume()
+        if (!initialized) return
         enterImmersiveMode()
         webView.onResume()
         popupWebView?.onResume()
@@ -83,17 +102,20 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        if (!initialized) return
         cursorOverlay.stopMoving()
-        CookieManager.getInstance().flush()
+        flushCookiesSafely()
         webView.onPause()
         popupWebView?.onPause()
     }
 
     override fun onDestroy() {
-        cursorOverlay.stopMoving()
+        if (initialized) {
+            cursorOverlay.stopMoving()
+            destroyWebView(popupWebView)
+            destroyWebView(webView)
+        }
         uiHandler.removeCallbacksAndMessages(null)
-        destroyWebView(popupWebView)
-        destroyWebView(webView)
         super.onDestroy()
     }
 
@@ -102,9 +124,19 @@ class MainActivity : Activity() {
         if (hasFocus) enterImmersiveMode()
     }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        val keyCode = event.keyCode
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (!initialized) return
+        applyOverscanPadding()
+        rootLayout.post {
+            applyPageOptimizations(activeWebView(), activeWebView().url)
+        }
+    }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!initialized) return super.dispatchKeyEvent(event)
+
+        val keyCode = event.keyCode
         if (keyCode == KeyEvent.KEYCODE_MENU && event.action == KeyEvent.ACTION_UP) {
             showQuickMenu()
             return true
@@ -123,6 +155,11 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in API 33, retained for API 21-32 Fire Stick and Android TV compatibility")
     override fun onBackPressed() {
+        if (!initialized) {
+            super.onBackPressed()
+            return
+        }
+
         if (customVideoView != null) {
             exitFullscreenVideo()
             return
@@ -152,12 +189,28 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun showStartupError(error: Throwable) {
+        val padding = (24 * resources.displayMetrics.density).toInt()
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.BLACK)
+        }
+        val text = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            setPadding(padding, padding, padding, padding)
+            text = "Udemy TV failed to initialize WebView:\n\n" + Log.getStackTraceString(error)
+        }
+        scroll.addView(text)
+        setContentView(scroll)
+    }
+
     private fun buildLayout() {
         val density = resources.displayMetrics.density
 
         rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
         }
+        applyOverscanPadding()
 
         webView = WebView(this).apply {
             isFocusable = true
@@ -267,15 +320,26 @@ class MainActivity : Activity() {
     }
 
     private fun configureCookies(target: WebView) {
-        val manager = CookieManager.getInstance()
-        manager.setAcceptCookie(true)
-        manager.setAcceptThirdPartyCookies(target, true)
+        try {
+            val manager = CookieManager.getInstance()
+            manager.setAcceptCookie(true)
+            manager.setAcceptThirdPartyCookies(target, true)
+        } catch (t: Throwable) {
+            Log.w("UdemyTV", "Cookie configuration warning", t)
+        }
+    }
+
+    private fun flushCookiesSafely() {
+        try {
+            CookieManager.getInstance().flush()
+        } catch (_: Throwable) {
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun configureWebView(target: WebView, isPopup: Boolean) {
         target.setBackgroundColor(Color.BLACK)
-        target.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        target.setInitialScale(computeInitialScalePercent(target))
 
         target.settings.apply {
             javaScriptEnabled = true
@@ -284,6 +348,7 @@ class MainActivity : Activity() {
             mediaPlaybackRequiresUserGesture = false
             useWideViewPort = true
             loadWithOverviewMode = true
+            textZoom = 100
             setSupportZoom(false)
             builtInZoomControls = false
             displayZoomControls = false
@@ -331,16 +396,11 @@ class MainActivity : Activity() {
                 return handleOverrideUrl(url)
             }
 
-            override fun onPageCommitVisible(view: WebView, url: String?) {
-                super.onPageCommitVisible(view, url)
-                applyPageOptimizations(view, url)
-            }
-
             override fun onPageFinished(view: WebView, url: String?) {
                 super.onPageFinished(view, url)
                 loadingBar.visibility = View.GONE
                 applyPageOptimizations(view, url)
-                CookieManager.getInstance().flush()
+                flushCookiesSafely()
             }
 
             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
@@ -348,21 +408,21 @@ class MainActivity : Activity() {
                 applyPageOptimizations(view, url)
             }
 
+            @Deprecated("Retained for API 21+ Fire Stick compatibility without API 23 WebResourceError")
             override fun onReceivedError(
                 view: WebView,
-                request: WebResourceRequest,
-                error: WebResourceError
+                errorCode: Int,
+                description: String?,
+                failingUrl: String?
             ) {
-                super.onReceivedError(view, request, error)
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
-                val code = error.errorCode
-                val isNetworkFailure = code == ERROR_HOST_LOOKUP ||
-                    code == ERROR_CONNECT ||
-                    code == ERROR_TIMEOUT
-                if (request.isForMainFrame && isNetworkFailure) {
+                super.onReceivedError(view, errorCode, description, failingUrl)
+                val isNetworkFailure = errorCode == ERROR_HOST_LOOKUP ||
+                    errorCode == ERROR_CONNECT ||
+                    errorCode == ERROR_TIMEOUT
+                if (isNetworkFailure) {
                     Toast.makeText(
                         this@MainActivity,
-                        "Network error. Press Menu to reload or switch URL.",
+                        "Network error ($errorCode). Press Menu to reload.",
                         Toast.LENGTH_LONG
                     ).show()
                 }
@@ -464,9 +524,35 @@ class MainActivity : Activity() {
 
     private fun applyPageOptimizations(target: WebView, url: String?) {
         if (!PageCleanupScript.shouldInjectCleanup(url)) return
-        target.evaluateJavascript(PageCleanupScript.buildViewportScaleJs(desktopFitViewport), null)
+        target.setInitialScale(computeInitialScalePercent(target))
+        target.evaluateJavascript(
+            PageCleanupScript.buildViewportScaleJs(desktopFitViewport, currentViewportWidthDp(target)),
+            null
+        )
         if (cleanupEnabled) {
             target.evaluateJavascript(PageCleanupScript.buildCleanupJs(), null)
+        }
+    }
+
+    private fun applyOverscanPadding() {
+        val dm = resources.displayMetrics
+        val padH = if (overscanSafeMargin) (dm.widthPixels * 0.03f).toInt() else 0
+        val padV = if (overscanSafeMargin) (dm.heightPixels * 0.03f).toInt() else 0
+        rootLayout.setPadding(padH, padV, padH, padV)
+    }
+
+    private fun currentViewportWidthDp(target: WebView): Float {
+        val dm = resources.displayMetrics
+        val padTotal = if (overscanSafeMargin) (dm.widthPixels * 0.03f).toInt() * 2 else 0
+        val widthPx = target.width.takeIf { it > 0 } ?: (dm.widthPixels - padTotal)
+        return widthPx / dm.density
+    }
+
+    private fun computeInitialScalePercent(target: WebView): Int {
+        return if (desktopFitViewport) {
+            (PageCleanupScript.computeDesktopScale(currentViewportWidthDp(target)) * 100f).toInt()
+        } else {
+            100
         }
     }
 
@@ -474,7 +560,13 @@ class MainActivity : Activity() {
         if (customVideoView != null) return
         val target = activeWebView()
         target.evaluateJavascript(
-            PageCleanupScript.buildScrollAtPointJs(cursorX, cursorY, deltaY),
+            PageCleanupScript.buildScrollAtPointJs(
+                cursorX,
+                cursorY,
+                deltaY,
+                target.width,
+                target.height
+            ),
             null
         )
     }
@@ -513,13 +605,60 @@ class MainActivity : Activity() {
         webView.requestFocus()
     }
 
+    private fun triggerVideoFullscreen() {
+        if (customVideoView != null) {
+            exitFullscreenVideo()
+            return
+        }
+        val target = activeWebView()
+        uiHandler.postDelayed({
+            requestFullscreenTap(target, allowHoverRetry = true)
+        }, 150L)
+    }
+
+    private fun requestFullscreenTap(target: WebView, allowHoverRetry: Boolean) {
+        target.evaluateJavascript(PageCleanupScript.buildFullscreenTargetJs()) { rawResult ->
+            val result = rawResult?.trim()?.removeSurrounding("\"") ?: "none"
+            val parts = result.substringAfter(':', "").split(',')
+            val nx = parts.getOrNull(0)?.toFloatOrNull()
+            val ny = parts.getOrNull(1)?.toFloatOrNull()
+            val validCoords = nx != null && ny != null && target.width > 0 && target.height > 0
+
+            if (result.startsWith("btn:") && validCoords) {
+                val x = (nx!! * target.width).coerceIn(0f, target.width.toFloat())
+                val y = (ny!! * target.height).coerceIn(0f, target.height.toFloat())
+                target.requestFocus()
+                CursorOverlayView.dispatchHover(target, x, y)
+                CursorOverlayView.dispatchTap(target, x, y)
+            } else if (result.startsWith("wake:") && validCoords && allowHoverRetry) {
+                val x = (nx!! * target.width).coerceIn(0f, target.width.toFloat())
+                val y = (ny!! * target.height).coerceIn(0f, target.height.toFloat())
+                CursorOverlayView.dispatchHover(target, x, y)
+                uiHandler.postDelayed({
+                    requestFullscreenTap(target, allowHoverRetry = false)
+                }, 220L)
+            } else {
+                dispatchKeyF(target)
+            }
+        }
+    }
+
+    private fun dispatchKeyF(target: WebView) {
+        target.requestFocus()
+        val now = SystemClock.uptimeMillis()
+        target.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F, 0))
+        target.dispatchKeyEvent(KeyEvent(now, now + 20L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_F, 0))
+    }
+
     private fun showQuickMenu() {
         val items = arrayOf(
+            if (customVideoView != null) "Exit Fullscreen Video" else "Fullscreen Video",
             if (cursorOverlay.cursorEnabled) "Switch to Native D-Pad Mode" else "Switch to Cursor Mode",
             "Go to Roku Udemy Home",
             "Go to Global Login",
             if (cleanupEnabled) "Footer & Script Blocker: ON" else "Footer & Script Blocker: OFF",
             if (desktopFitViewport) "Layout: Desktop Fit (1280px)" else "Layout: Large TV Zoom",
+            if (overscanSafeMargin) "TV Safe Margin (Overscan): ON" else "TV Safe Margin (Overscan): OFF",
             if (desktopUserAgent) "User-Agent: Desktop Chrome" else "User-Agent: Device Default",
             "Reload Page",
             "Clear Cache & Reload"
@@ -529,25 +668,37 @@ class MainActivity : Activity() {
             .setTitle("Udemy TV Controls")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> cursorOverlay.cursorEnabled = !cursorOverlay.cursorEnabled
-                    1 -> {
+                    0 -> triggerVideoFullscreen()
+                    1 -> cursorOverlay.cursorEnabled = !cursorOverlay.cursorEnabled
+                    2 -> {
                         closePopupWebView()
                         webView.loadUrl(NavigationPolicy.ROKU_HOME_URL)
                     }
-                    2 -> {
+                    3 -> {
                         closePopupWebView()
                         webView.loadUrl(NavigationPolicy.GLOBAL_LOGIN_URL)
                     }
-                    3 -> {
+                    4 -> {
                         cleanupEnabled = !cleanupEnabled
+                        savePref("cleanupEnabled", cleanupEnabled)
                         activeWebView().reload()
                     }
-                    4 -> {
+                    5 -> {
                         desktopFitViewport = !desktopFitViewport
+                        savePref("desktopFitViewport", desktopFitViewport)
                         applyPageOptimizations(activeWebView(), activeWebView().url)
                     }
-                    5 -> {
+                    6 -> {
+                        overscanSafeMargin = !overscanSafeMargin
+                        savePref("overscanSafeMargin", overscanSafeMargin)
+                        applyOverscanPadding()
+                        rootLayout.post {
+                            applyPageOptimizations(activeWebView(), activeWebView().url)
+                        }
+                    }
+                    7 -> {
                         desktopUserAgent = !desktopUserAgent
+                        savePref("desktopUserAgent", desktopUserAgent)
                         webView.settings.userAgentString = if (desktopUserAgent) {
                             NavigationPolicy.DESKTOP_USER_AGENT
                         } else {
@@ -555,14 +706,18 @@ class MainActivity : Activity() {
                         }
                         webView.reload()
                     }
-                    6 -> activeWebView().reload()
-                    7 -> {
+                    8 -> activeWebView().reload()
+                    9 -> {
                         webView.clearCache(true)
                         webView.reload()
                     }
                 }
             }
             .show()
+    }
+
+    private fun savePref(key: String, value: Boolean) {
+        getPreferences(MODE_PRIVATE).edit().putBoolean(key, value).apply()
     }
 
     private fun schedulePillFade() {
@@ -574,22 +729,14 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     private fun enterImmersiveMode() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.setDecorFitsSystemWindows(false)
-            window.insetsController?.hide(
-                android.view.WindowInsets.Type.statusBars() or
-                    android.view.WindowInsets.Type.navigationBars()
+        window.decorView.systemUiVisibility = (
+            View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
             )
-        } else {
-            window.decorView.systemUiVisibility = (
-                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
-                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                    View.SYSTEM_UI_FLAG_FULLSCREEN or
-                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                )
-        }
     }
 
     private fun destroyWebView(target: WebView?) {

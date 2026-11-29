@@ -196,12 +196,27 @@ class CursorOverlayView(context: Context) : View(context) {
             }
         }
         invalidate()
+        withTargetCoordinates { target, x, y ->
+            dispatchHover(target, x, y)
+        }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean = false
 
+    override fun onHoverEvent(event: MotionEvent): Boolean = false
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean = false
+
     private fun dispatchTapAtCursor() {
+        focusTargetProvider?.invoke()?.requestFocus()
+        withTargetCoordinates { target, x, y ->
+            dispatchTap(target, x, y)
+        }
+    }
+
+    private fun withTargetCoordinates(block: (target: View, x: Float, y: Float) -> Unit) {
         val target = tapDispatchViewProvider?.invoke() ?: return
+        if (target.width <= 0 || target.height <= 0) return
         val location = IntArray(2)
         val overlayLoc = IntArray(2)
         target.getLocationOnScreen(location)
@@ -209,34 +224,54 @@ class CursorOverlayView(context: Context) : View(context) {
 
         val targetX = (cursorX + overlayLoc[0] - location[0]).coerceIn(0f, target.width.toFloat())
         val targetY = (cursorY + overlayLoc[1] - location[1]).coerceIn(0f, target.height.toFloat())
+        block(target, targetX, targetY)
+    }
 
-        val downTime = SystemClock.uptimeMillis()
-        val downEvent = MotionEvent.obtain(
-            downTime,
-            downTime,
-            MotionEvent.ACTION_DOWN,
-            targetX,
-            targetY,
-            0
-        ).apply {
-            source = InputDevice.SOURCE_TOUCHSCREEN
+    companion object {
+        fun dispatchHover(target: View, x: Float, y: Float) {
+            val now = SystemClock.uptimeMillis()
+            val hoverEvent = MotionEvent.obtain(
+                now,
+                now,
+                MotionEvent.ACTION_HOVER_MOVE,
+                x,
+                y,
+                0
+            ).apply {
+                source = InputDevice.SOURCE_MOUSE
+            }
+            target.dispatchGenericMotionEvent(hoverEvent)
+            hoverEvent.recycle()
         }
 
-        val upEvent = MotionEvent.obtain(
-            downTime,
-            downTime + 35L,
-            MotionEvent.ACTION_UP,
-            targetX,
-            targetY,
-            0
-        ).apply {
-            source = InputDevice.SOURCE_TOUCHSCREEN
-        }
+        fun dispatchTap(target: View, x: Float, y: Float) {
+            val downTime = SystemClock.uptimeMillis()
+            val downEvent = MotionEvent.obtain(
+                downTime,
+                downTime,
+                MotionEvent.ACTION_DOWN,
+                x,
+                y,
+                0
+            ).apply {
+                source = InputDevice.SOURCE_TOUCHSCREEN
+            }
 
-        focusTargetProvider?.invoke()?.requestFocus()
-        target.dispatchTouchEvent(downEvent)
-        target.dispatchTouchEvent(upEvent)
-        downEvent.recycle()
-        upEvent.recycle()
+            val upEvent = MotionEvent.obtain(
+                downTime,
+                downTime + 35L,
+                MotionEvent.ACTION_UP,
+                x,
+                y,
+                0
+            ).apply {
+                source = InputDevice.SOURCE_TOUCHSCREEN
+            }
+
+            target.dispatchTouchEvent(downEvent)
+            target.dispatchTouchEvent(upEvent)
+            downEvent.recycle()
+            upEvent.recycle()
+        }
     }
 }

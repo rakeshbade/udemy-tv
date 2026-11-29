@@ -91,16 +91,22 @@ object PageCleanupScript {
         """.trimIndent()
     }
 
-    fun buildViewportScaleJs(desktopFit: Boolean): String {
+    fun buildViewportScaleJs(desktopFit: Boolean, viewWidthDp: Float = 960f): String {
         val content = if (desktopFit) {
-            "width=1280, initial-scale=1.0"
+            val scale = computeDesktopScale(viewWidthDp)
+            val scaleStr = String.format(java.util.Locale.US, "%.4f", scale)
+            "width=1280, initial-scale=$scaleStr, minimum-scale=$scaleStr, maximum-scale=$scaleStr"
         } else {
-            "width=device-width, initial-scale=1.0"
+            "width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0"
         }
         return """
             (function() {
               try {
-                var meta = document.querySelector('meta[name="viewport"]');
+                var metas = document.querySelectorAll('meta[name="viewport"]');
+                var meta = metas.length > 0 ? metas[0] : null;
+                for (var i = 1; i < metas.length; i++) {
+                  if (metas[i].parentNode) metas[i].parentNode.removeChild(metas[i]);
+                }
                 if (!meta) {
                   meta = document.createElement('meta');
                   meta.name = 'viewport';
@@ -114,13 +120,26 @@ object PageCleanupScript {
         """.trimIndent()
     }
 
-    fun buildScrollAtPointJs(rawX: Float, rawY: Float, deltaY: Int): String {
+    fun computeDesktopScale(viewWidthDp: Float): Float {
+        val safeWidth = if (viewWidthDp > 0f) viewWidthDp else 960f
+        return (safeWidth / 1280f).coerceIn(0.35f, 1.5f)
+    }
+
+    fun buildScrollAtPointJs(
+        rawX: Float,
+        rawY: Float,
+        deltaY: Int,
+        viewWidthPx: Int = 0,
+        viewHeightPx: Int = 0
+    ): String {
         return """
             (function() {
               try {
                 var dpr = window.devicePixelRatio || 1;
-                var x = $rawX / dpr;
-                var y = $rawY / dpr;
+                var vw = $viewWidthPx;
+                var vh = $viewHeightPx;
+                var x = vw > 0 ? ($rawX / vw) * (window.innerWidth || (vw / dpr)) : ($rawX / dpr);
+                var y = vh > 0 ? ($rawY / vh) * (window.innerHeight || (vh / dpr)) : ($rawY / dpr);
                 var el = document.elementFromPoint(x, y);
                 while (el && el !== document.body && el !== document.documentElement) {
                   var style = window.getComputedStyle(el);
@@ -158,6 +177,92 @@ object PageCleanupScript {
                 }
                 $op
               } catch (e) {}
+            })();
+        """.trimIndent()
+    }
+
+    fun buildFullscreenTargetJs(): String {
+        return """
+            (function() {
+              try {
+                var videos = document.querySelectorAll('video');
+                var v = null;
+                for (var i = 0; i < videos.length; i++) {
+                  var vr = videos[i].getBoundingClientRect();
+                  if (vr.width > 0 && vr.height > 0) {
+                    v = videos[i];
+                    if (!v.paused) break;
+                  }
+                }
+                function wake(el) {
+                  if (!el) return;
+                  var rect = el.getBoundingClientRect();
+                  var x = rect.left + rect.width / 2;
+                  var y = rect.top + rect.height / 2;
+                  var types = ['pointerover', 'pointermove', 'mouseover', 'mousemove'];
+                  for (var t = 0; t < types.length; t++) {
+                    try {
+                      el.dispatchEvent(new MouseEvent(types[t], {
+                        bubbles: true, cancelable: true, clientX: x, clientY: y
+                      }));
+                    } catch (e) {}
+                  }
+                }
+                var p = v;
+                for (var up = 0; up < 6 && p; up++) {
+                  wake(p);
+                  p = p.parentElement;
+                }
+                function isFsControl(el) {
+                  var dp = (el.getAttribute('data-purpose') || '').toLowerCase();
+                  var cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+                  var aria = (el.getAttribute('aria-label') || '').toLowerCase();
+                  var title = (el.getAttribute('title') || '').toLowerCase();
+                  var text = dp + ' ' + cls + ' ' + aria + ' ' + title;
+                  return text.indexOf('fullscreen') !== -1 ||
+                    text.indexOf('full screen') !== -1 ||
+                    text.indexOf('full-screen') !== -1;
+                }
+                var btns = document.querySelectorAll('button, [role="button"]');
+                var best = null;
+                for (var j = 0; j < btns.length; j++) {
+                  if (isFsControl(btns[j])) {
+                    var r = btns[j].getBoundingClientRect();
+                    if (r.width > 0 && r.height > 0) {
+                      best = btns[j];
+                      break;
+                    }
+                  }
+                }
+                var vpW = (window.visualViewport && window.visualViewport.width) ? window.visualViewport.width : window.innerWidth;
+                var vpH = (window.visualViewport && window.visualViewport.height) ? window.visualViewport.height : window.innerHeight;
+                var offX = (window.visualViewport && window.visualViewport.offsetLeft) ? window.visualViewport.offsetLeft : 0;
+                var offY = (window.visualViewport && window.visualViewport.offsetTop) ? window.visualViewport.offsetTop : 0;
+                if (!vpW || !vpH) return 'none';
+                if (best) {
+                  var br = best.getBoundingClientRect();
+                  if (br.top < 0 || br.bottom > vpH) {
+                    best.scrollIntoView(false);
+                    br = best.getBoundingClientRect();
+                  }
+                  var nx = (br.left + br.width / 2 - offX) / vpW;
+                  var ny = (br.top + br.height / 2 - offY) / vpH;
+                  return 'btn:' + nx + ',' + ny;
+                }
+                if (v) {
+                  var vr2 = v.getBoundingClientRect();
+                  if (vr2.top < 0 || vr2.bottom > vpH) {
+                    v.scrollIntoView(false);
+                    vr2 = v.getBoundingClientRect();
+                  }
+                  var vx = (vr2.left + vr2.width / 2 - offX) / vpW;
+                  var vy = (vr2.top + vr2.height * 0.85 - offY) / vpH;
+                  return 'wake:' + vx + ',' + vy;
+                }
+                return 'none';
+              } catch (e) {
+                return 'none';
+              }
             })();
         """.trimIndent()
     }
