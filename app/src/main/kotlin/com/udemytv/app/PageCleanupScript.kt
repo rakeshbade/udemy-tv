@@ -1,0 +1,164 @@
+package com.udemytv.app
+
+/**
+ * Generates ES5-compatible CSS/JS cleanup snippets so both older Fire OS 5/6 WebViews
+ * and modern Android TV WebViews run cleanly without syntax or React DOM unmount errors.
+ */
+object PageCleanupScript {
+
+    fun shouldInjectCleanup(url: String?): Boolean {
+        return NavigationPolicy.isUdemyHost(url)
+    }
+
+    fun buildCleanupJs(): String {
+        return """
+            (function() {
+              try {
+                if (typeof window.gtag !== 'function') window.gtag = function() {};
+                if (typeof window.ga !== 'function') window.ga = function() {};
+                if (typeof window.fbq !== 'function') window.fbq = function() {};
+
+                var styleId = 'udemy-tv-cleanup-style';
+                if (!document.getElementById(styleId)) {
+                  var style = document.createElement('style');
+                  style.id = styleId;
+                  style.type = 'text/css';
+                  style.appendChild(document.createTextNode(
+                    'footer, [role="contentinfo"], [data-purpose="footer"], [class*="footer--"], [class*="ud-footer"], #footer {' +
+                    '  display: none !important; visibility: hidden !important; height: 0 !important;' +
+                    '  min-height: 0 !important; max-height: 0 !important; margin: 0 !important;' +
+                    '  padding: 0 !important; border: 0 !important; overflow: hidden !important;' +
+                    '}' +
+                    '#onetrust-consent-sdk, [id^="onetrust"], [class*="onetrust"], [data-purpose="cookie-consent"],' +
+                    '[data-purpose="smart-bar"], [class*="smart-bar--"], [data-purpose="app-download"],' +
+                    '#launcher, .intercom-lightweight-app {' +
+                    '  display: none !important; visibility: hidden !important;' +
+                    '}' +
+                    ':focus { outline: 3px solid #a435f0 !important; outline-offset: 2px !important; }'
+                  ));
+                  (document.head || document.documentElement).appendChild(style);
+                }
+
+                function cleanNodes() {
+                  var i, j, el, parent, children;
+                  var removable = document.querySelectorAll(
+                    '#onetrust-consent-sdk, [id^="onetrust"], #launcher, .intercom-lightweight-app'
+                  );
+                  for (i = 0; i < removable.length; i++) {
+                    el = removable[i];
+                    parent = el.parentNode;
+                    if (parent) parent.removeChild(el);
+                  }
+
+                  var footers = document.querySelectorAll(
+                    'footer, [role="contentinfo"], [data-purpose="footer"], [class*="ud-footer"], #footer'
+                  );
+                  for (i = 0; i < footers.length; i++) {
+                    el = footers[i];
+                    el.style.setProperty('display', 'none', 'important');
+                    el.setAttribute('aria-hidden', 'true');
+                    children = el.querySelectorAll('a, button, input, select, [tabindex]');
+                    for (j = 0; j < children.length; j++) {
+                      children[j].setAttribute('tabindex', '-1');
+                    }
+                    var heavy = el.querySelectorAll('iframe, img');
+                    for (j = 0; j < heavy.length; j++) {
+                      if (heavy[j].parentNode) heavy[j].parentNode.removeChild(heavy[j]);
+                    }
+                  }
+                }
+
+                cleanNodes();
+
+                if (!window.__udemyTvObserver && typeof MutationObserver !== 'undefined' && document.body) {
+                  var timer = null;
+                  window.__udemyTvObserver = new MutationObserver(function(mutations) {
+                    var hasAdded = false;
+                    for (var i = 0; i < mutations.length; i++) {
+                      if (mutations[i].addedNodes && mutations[i].addedNodes.length > 0) {
+                        hasAdded = true;
+                        break;
+                      }
+                    }
+                    if (!hasAdded) return;
+                    if (timer) clearTimeout(timer);
+                    timer = setTimeout(cleanNodes, 150);
+                  });
+                  window.__udemyTvObserver.observe(document.body, { childList: true, subtree: true });
+                }
+              } catch (e) {}
+            })();
+        """.trimIndent()
+    }
+
+    fun buildViewportScaleJs(desktopFit: Boolean): String {
+        val content = if (desktopFit) {
+            "width=1280, initial-scale=1.0"
+        } else {
+            "width=device-width, initial-scale=1.0"
+        }
+        return """
+            (function() {
+              try {
+                var meta = document.querySelector('meta[name="viewport"]');
+                if (!meta) {
+                  meta = document.createElement('meta');
+                  meta.name = 'viewport';
+                  (document.head || document.documentElement).appendChild(meta);
+                }
+                if (meta.getAttribute('content') !== '$content') {
+                  meta.setAttribute('content', '$content');
+                }
+              } catch (e) {}
+            })();
+        """.trimIndent()
+    }
+
+    fun buildScrollAtPointJs(rawX: Float, rawY: Float, deltaY: Int): String {
+        return """
+            (function() {
+              try {
+                var dpr = window.devicePixelRatio || 1;
+                var x = $rawX / dpr;
+                var y = $rawY / dpr;
+                var el = document.elementFromPoint(x, y);
+                while (el && el !== document.body && el !== document.documentElement) {
+                  var style = window.getComputedStyle(el);
+                  var overflowY = style ? style.overflowY : '';
+                  if ((overflowY === 'auto' || overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 4) {
+                    var before = el.scrollTop;
+                    el.scrollTop += $deltaY;
+                    if (el.scrollTop !== before) return;
+                  }
+                  el = el.parentElement;
+                }
+                window.scrollBy(0, $deltaY);
+              } catch (e) {}
+            })();
+        """.trimIndent()
+    }
+
+    fun buildMediaKeyJs(action: String): String {
+        val op = when (action) {
+            "play_pause" -> "if (v.paused) { v.play(); } else { v.pause(); }"
+            "play" -> "v.play();"
+            "pause" -> "v.pause();"
+            "ff" -> "v.currentTime = Math.min(v.duration || v.currentTime + 10, v.currentTime + 10);"
+            "rw" -> "v.currentTime = Math.max(0, v.currentTime - 10);"
+            else -> ""
+        }
+        return """
+            (function() {
+              try {
+                var videos = document.querySelectorAll('video');
+                if (!videos || videos.length === 0) return;
+                var v = videos[0];
+                for (var i = 0; i < videos.length; i++) {
+                  if (!videos[i].paused) { v = videos[i]; break; }
+                }
+                $op
+              } catch (e) {}
+            })();
+        """.trimIndent()
+    }
+}
