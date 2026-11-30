@@ -9,8 +9,11 @@ object NavigationPolicy {
     const val ROKU_HOME_URL = "https://roku.udemy.com/organization/home/"
     const val GLOBAL_LOGIN_URL = "https://www.udemy.com/organization/global-login/"
 
+    // Chrome on Android tablet: Udemy serves touch-friendly controls (always visible, tap-activated)
+    // rather than hover-activated desktop controls that disappear without a real mouse.
+    // This fixes flaky play/pause/seek on TV remotes which generate no mousemove events.
     const val DESKTOP_USER_AGENT =
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        "Mozilla/5.0 (Linux; Android 13; Pixel Tablet) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.6367.82 Safari/537.36"
 
     enum class UrlAction {
         LOAD_IN_WEBVIEW,
