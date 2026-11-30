@@ -1,0 +1,230 @@
+name: Build and Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version bump computed from latest GitHub Release'
+        required: true
+        default: 'patch'
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+          - custom
+      custom_version:
+        description: 'Custom semantic version (e.g. 1.2.3 or v1.2.3), used only when bump=custom'
+        required: false
+        default: ''
+        type: string
+      prerelease:
+        description: 'Mark GitHub Release as pre-release'
+        required: false
+        default: false
+        type: boolean
+      release_notes:
+        description: 'Optional extra notes to prepend to generated release notes'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & Publish GitHub Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Enforce main branch execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::Manual build and release must be run from the main branch (got ${GITHUB_REF})."
+            exit 1
+          fi
+
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next version from GitHub Releases
+        id: version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_CUSTOM_VERSION: ${{ inputs.custom_version }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/next_version.py \
+            --bump "${INPUT_BUMP}" \
+            --custom-version "${INPUT_CUSTOM_VERSION}" \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: Check that target git tag does not already exist
+        shell: bash
+        env:
+          TAG_NAME: ${{ steps.version.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ -n "$(git ls-remote --tags origin "refs/tags/${TAG_NAME}")" ]; then
+            echo "::error::Git tag ${TAG_NAME} already exists on origin."
+            exit 1
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Ensure Android SDK 34 and Build-Tools 34.0.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          if [ ! -d "${SDK_ROOT}/platforms/android-34" ] || [ ! -d "${SDK_ROOT}/build-tools/34.0.0" ]; then
+            (yes || true) | "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --sdk_root="${SDK_ROOT}" --licenses >/dev/null
+            "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --sdk_root="${SDK_ROOT}" "platforms;android-34" "build-tools;34.0.0"
+          fi
+
+      - name: Configure optional release keystore
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${KEYSTORE_B64}" ]; then
+            KEYSTORE_FILE="${RUNNER_TEMP}/release.keystore"
+            printf '%s' "${KEYSTORE_B64}" | base64 --decode > "${KEYSTORE_FILE}"
+            echo "ANDROID_KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=${KEYSTORE_PASS}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=${KEY_ALIAS}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=${KEY_PASS}" >> "$GITHUB_ENV"
+            echo "SIGNING_MODE=release-keystore" >> "$GITHUB_ENV"
+          else
+            echo "SIGNING_MODE=debug-fallback" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run unit tests, lint, and build versioned release APK
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        run: |
+          gradle --no-daemon \
+            -PappVersionName="${VERSION_NAME}" \
+            -PappVersionCode="${VERSION_CODE}" \
+            testDebugUnitTest lintVitalRelease assembleRelease
+
+      - name: Verify APK signature and embedded version metadata
+        shell: bash
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/release/app-release.apk"
+          "${ANDROID_HOME}/build-tools/34.0.0/apksigner" verify --verbose --print-certs "${APK}"
+          BADGING="$("${ANDROID_HOME}/build-tools/34.0.0/aapt2" dump badging "${APK}")"
+          echo "${BADGING}" | head -n 25
+          echo "${BADGING}" | grep -q "versionCode='${VERSION_CODE}'"
+          echo "${BADGING}" | grep -q "versionName='${VERSION_NAME}'"
+
+      - name: Prepare release assets
+        shell: bash
+        env:
+          TAG_NAME: ${{ steps.version.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          cp app/build/outputs/apk/release/app-release.apk "release-assets/udemy-tv-${TAG_NAME}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "release-assets/udemy-tv.apk"
+          (cd release-assets && sha256sum "udemy-tv-${TAG_NAME}.apk" "udemy-tv.apk" > checksums.txt)
+          cat release-assets/checksums.txt
+
+      - name: Publish GitHub Release
+        id: publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ steps.version.outputs.tag_name }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          PREVIOUS_TAG: ${{ steps.version.outputs.previous_tag }}
+          EXTRA_NOTES: ${{ inputs.release_notes }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          ARGS=(
+            release create "${TAG_NAME}"
+            "release-assets/udemy-tv-${TAG_NAME}.apk"
+            "release-assets/udemy-tv.apk"
+            "release-assets/checksums.txt"
+            --target "${GITHUB_SHA}"
+            --title "Udemy TV ${TAG_NAME}"
+            --generate-notes
+          )
+          if [ -n "${PREVIOUS_TAG}" ]; then
+            ARGS+=(--notes-start-tag "${PREVIOUS_TAG}")
+          fi
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            ARGS+=(--prerelease)
+          fi
+          METADATA_NOTE="Android \`versionName\`: \`${VERSION_NAME}\` | \`versionCode\`: \`${VERSION_CODE}\` | Signing: \`${SIGNING_MODE}\`"
+          if [ -n "${EXTRA_NOTES}" ]; then
+            ARGS+=(--notes "${EXTRA_NOTES}"$'\n\n'"${METADATA_NOTE}")
+          else
+            ARGS+=(--notes "${METADATA_NOTE}")
+          fi
+          RELEASE_URL="$(gh "${ARGS[@]}")"
+          echo "release_url=${RELEASE_URL}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload unit test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-unit-test-results
+          path: app/build/test-results/testDebugUnitTest/
+          if-no-files-found: warn
+
+      - name: Write job summary
+        shell: bash
+        env:
+          TAG_NAME: ${{ steps.version.outputs.tag_name }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          RELEASE_URL: ${{ steps.publish.outputs.release_url }}
+        run: |
+          {
+            echo "## Udemy TV Release ${TAG_NAME}"
+            echo ""
+            echo "- **Release**: ${RELEASE_URL}"
+            echo "- **Tag**: \`${TAG_NAME}\`"
+            echo "- **versionName**: \`${VERSION_NAME}\`"
+            echo "- **versionCode**: \`${VERSION_CODE}\`"
+            echo "- **Commit**: \`${GITHUB_SHA}\`"
+            echo "- **Signing**: \`${SIGNING_MODE}\`"
+            echo ""
+            echo '```'
+            cat release-assets/checksums.txt
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"

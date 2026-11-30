@@ -26,9 +26,17 @@ chmod +x build-in-docker.sh
 
 Output APK: `dist/udemy-tv.apk`
 
+## CI/CD & Automated GitHub Releases
+
+- **Continuous Integration** ([.github/workflows/ci.yml](.github/workflows/ci.yml)): Runs on every push/PR to `main` (and via `workflow_dispatch`) to execute `testDebugUnitTest`, `lintVitalRelease`, `assembleRelease`, `apksigner verify`, and `aapt2 dump badging`, uploading the APK and test results as workflow artifacts.
+- **Manual Build & Release** ([.github/workflows/release.yml](.github/workflows/release.yml)): Triggered manually (`workflow_dispatch`) from the `main` branch (`Actions` → **Build and Release** → **Run workflow**):
+  - Queries existing GitHub Releases via [.github/scripts/next_version.py](.github/scripts/next_version.py) to compute the next semantic version (`patch`, `minor`, `major`, or `custom`) and monotonic `versionCode` (`MAJOR * 10000 + MINOR * 100 + PATCH`). Starting from zero releases, `patch` defaults to `v1.0.0` (`versionCode` `10000`).
+  - Runs all unit tests, lint, and release APK build with `-PappVersionName` / `-PappVersionCode`, verifies the APK signature and embedded version metadata, and publishes the GitHub Release with `udemy-tv-vX.Y.Z.apk`, `udemy-tv.apk`, `checksums.txt`, and auto-generated release notes.
+  - Optional repository secrets for consistent production signing across releases: `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` (falls back to debug signing when unset).
+
 ## Sideloading to Fire Stick / Android TV
 
 1. Enable **Apps from Unknown Sources** / **Install unknown apps** (and **ADB Debugging** if installing over network) in TV settings.
 2. Either:
-   - Copy `dist/udemy-tv.apk` via USB / Downloader app / local HTTP file transfer onto the TV and install, **or**
+   - Download `udemy-tv.apk` from [GitHub Releases](../../releases) or copy `dist/udemy-tv.apk` via USB / Downloader app / local HTTP file transfer onto the TV and install, **or**
    - From a machine with `adb`: `adb connect <TV_IP>:5555 && adb install -r dist/udemy-tv.apk`
