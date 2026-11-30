@@ -328,4 +328,30 @@ object PageCleanupScript {
             })();
         """.trimIndent()
     }
+
+    /**
+     * Returns "playing", "paused", or "none" indicating whether a visible video element
+     * is present on the page. Used to decide whether D-pad keys should control the player
+     * instead of moving the virtual cursor.
+     */
+    fun buildVideoStateJs(): String {
+        return """
+            (function() {
+              try {
+                var videos = document.querySelectorAll('video');
+                if (!videos || videos.length === 0) return 'none';
+                for (var i = 0; i < videos.length; i++) {
+                  var v = videos[i];
+                  var r = v.getBoundingClientRect();
+                  if (r.width > 0 && r.height > 0 && (v.readyState >= 2 || v.duration > 0)) {
+                    return v.paused ? 'paused' : 'playing';
+                  }
+                }
+                return 'none';
+              } catch (e) {
+                return 'none';
+              }
+            })();
+        """.trimIndent()
+    }
 }

@@ -39,6 +39,21 @@ object NavigationPolicy {
         return host == "udemy.com" || host.endsWith(".udemy.com")
     }
 
+    /**
+     * Returns true when the current URL is a Udemy lecture/course player page.
+     * On these pages D-pad left/right/center should control video playback rather
+     * than moving the virtual cursor.
+     */
+    fun isLecturePage(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val lower = url.lowercase()
+        return isUdemyHost(url) && (
+            lower.contains("/learn/lecture/") ||
+            lower.contains("/learn/quiz/") ||
+            lower.contains("/learn/practice/")
+        )
+    }
+
     fun isAllowedProtectedMediaOrigin(origin: String?): Boolean {
         val host = extractHost(origin) ?: return false
         return host == "udemy.com" ||

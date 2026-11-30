@@ -88,7 +88,27 @@ class MainActivity : Activity() {
     private var pendingInstallApk: File? = null
     private var activeUpdateDialog: AlertDialog? = null
 
+    // Cached video state polled every ~1.5 s via JS; used to intercept D-pad on lecture pages.
+    // Values: "playing" | "paused" | "none"
+    private var videoActiveState = "none"
+
     private val uiHandler = Handler(Looper.getMainLooper())
+
+    /** Polls JS video state every 1.5 s when on a lecture URL so D-pad interception stays current. */
+    private val videoStatePollRunnable = object : Runnable {
+        override fun run() {
+            val url = if (initialized) activeWebView().url else null
+            if (NavigationPolicy.isLecturePage(url)) {
+                activeWebView().evaluateJavascript(PageCleanupScript.buildVideoStateJs()) { result ->
+                    videoActiveState = result?.trim('"') ?: "none"
+                }
+            } else {
+                videoActiveState = "none"
+            }
+            uiHandler.postDelayed(this, 1500L)
+        }
+    }
+
     private val hidePillRunnable = Runnable {
         if (initialized) {
             menuPill.animate().alpha(0.18f).setDuration(300L).start()
@@ -128,6 +148,7 @@ class MainActivity : Activity() {
             if (castReceiverEnabled) {
                 startCastServices()
             }
+            uiHandler.postDelayed(videoStatePollRunnable, 2000L)
             schedulePillFade()
         } catch (t: Throwable) {
             Log.e("UdemyTV", "Startup failure", t)
@@ -202,6 +223,10 @@ class MainActivity : Activity() {
         }
 
         if (handleMediaKey(event)) {
+            return true
+        }
+
+        if (handleDpadPlayerKey(event)) {
             return true
         }
 
@@ -645,6 +670,44 @@ class MainActivity : Activity() {
             activeWebView().evaluateJavascript(PageCleanupScript.buildMediaKeyJs(action), null)
         }
         return true
+    }
+
+    /**
+     * Intercepts D-pad center/left/right as video player controls when a lecture page is
+     * loaded and a visible video element is detected (videoActiveState != "none").
+     *
+     * Key mapping:
+     *  - Center / OK  → play / pause toggle
+     *  - D-pad Left   → rewind 10 s
+     *  - D-pad Right  → fast-forward 10 s
+     *  - D-pad Up/Down → not intercepted (passed to cursor overlay for scrolling)
+     *
+     * Both ACTION_DOWN and ACTION_UP are consumed for the mapped keys so the cursor
+     * overlay and WebView focus system do not also process them.
+     */
+    private fun handleDpadPlayerKey(event: KeyEvent): Boolean {
+        val url = activeWebView().url
+        if (!NavigationPolicy.isLecturePage(url)) return false
+        if (videoActiveState == "none") return false
+
+        val action = when (event.keyCode) {
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> "play_pause"
+            KeyEvent.KEYCODE_DPAD_LEFT -> "rw"
+            KeyEvent.KEYCODE_DPAD_RIGHT -> "ff"
+            else -> return false
+        }
+
+        if (event.action == KeyEvent.ACTION_UP && event.repeatCount == 0) {
+            activeWebView().evaluateJavascript(PageCleanupScript.buildMediaKeyJs(action), null)
+            val label = when (action) {
+                "play_pause" -> if (videoActiveState == "playing") "⏸ Pause" else "▶ Play"
+                "rw" -> "⏪ −10 s"
+                "ff" -> "⏩ +10 s"
+                else -> action
+            }
+            Toast.makeText(this, label, Toast.LENGTH_SHORT).show()
+        }
+        return true // consume both DOWN and UP to prevent cursor / focus side-effects
     }
 
     private fun exitFullscreenVideo() {
