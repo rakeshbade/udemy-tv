@@ -9,7 +9,7 @@ Minimal Android TV & Amazon Fire Stick WebView app for Udemy Business (`https://
   - `Up / Down / Left / Right`: Move cursor smoothly (auto-scrolls page or course sidebar when reaching top/bottom edges; cursor auto-hides after 6 seconds during video playback).
   - `OK / Center`: Click / tap element (triggers TV on-screen keyboard on text inputs).
   - `Back`: Exits fullscreen video, goes back in history, or double-press Back to exit.
-  - `Menu` button (or click top-right **Menu** pill): Opens **Udemy TV Controls** to switch between Cursor Mode and Native D-Pad Mode, jump between Roku Home and Global Login, toggle footer/script blocking, toggle viewport fit/zoom, or reload.
+  - `Menu` button (or click top-right **Menu** pill): Opens **Udemy TV Controls** to toggle fullscreen video, jump between Roku Home and Global Login, toggle Scripts Blocker, toggle viewport fit/zoom, toggle TV Safe Margin, check/install GitHub Release updates, or reload (always uses cursor navigation, desktop Chrome User-Agent, and hidden page footer).
   - Media remote keys (`Play/Pause`, `Play`, `Pause`, `Fast Forward`, `Rewind`): Control `<video>` playback directly.
 - **Fast Loading & Cleanup**:
   - Network-level blocking (`RequestBlocker`) drops analytics, tracking pixels, session replay, ads, chat widgets, and cookie-consent scripts before download.

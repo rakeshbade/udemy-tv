@@ -11,14 +11,15 @@ object PageCleanupScript {
     }
 
     fun buildCleanupJs(): String {
+        return buildFooterCleanupJs() + "\n" + buildScriptBlockerJs()
+    }
+
+    fun buildFooterCleanupJs(): String {
+        val observerJs = buildDomObserverJs("__udemyTvFooterObserver", "cleanFooters")
         return """
             (function() {
               try {
-                if (typeof window.gtag !== 'function') window.gtag = function() {};
-                if (typeof window.ga !== 'function') window.ga = function() {};
-                if (typeof window.fbq !== 'function') window.fbq = function() {};
-
-                var styleId = 'udemy-tv-cleanup-style';
+                var styleId = 'udemy-tv-footer-style';
                 if (!document.getElementById(styleId)) {
                   var style = document.createElement('style');
                   style.id = styleId;
@@ -29,27 +30,13 @@ object PageCleanupScript {
                     '  min-height: 0 !important; max-height: 0 !important; margin: 0 !important;' +
                     '  padding: 0 !important; border: 0 !important; overflow: hidden !important;' +
                     '}' +
-                    '#onetrust-consent-sdk, [id^="onetrust"], [class*="onetrust"], [data-purpose="cookie-consent"],' +
-                    '[data-purpose="smart-bar"], [class*="smart-bar--"], [data-purpose="app-download"],' +
-                    '#launcher, .intercom-lightweight-app {' +
-                    '  display: none !important; visibility: hidden !important;' +
-                    '}' +
                     ':focus { outline: 3px solid #a435f0 !important; outline-offset: 2px !important; }'
                   ));
                   (document.head || document.documentElement).appendChild(style);
                 }
 
-                function cleanNodes() {
-                  var i, j, el, parent, children;
-                  var removable = document.querySelectorAll(
-                    '#onetrust-consent-sdk, [id^="onetrust"], #launcher, .intercom-lightweight-app'
-                  );
-                  for (i = 0; i < removable.length; i++) {
-                    el = removable[i];
-                    parent = el.parentNode;
-                    if (parent) parent.removeChild(el);
-                  }
-
+                function cleanFooters() {
+                  var i, j, el, children;
                   var footers = document.querySelectorAll(
                     'footer, [role="contentinfo"], [data-purpose="footer"], [class*="ud-footer"], #footer'
                   );
@@ -68,11 +55,61 @@ object PageCleanupScript {
                   }
                 }
 
-                cleanNodes();
+                cleanFooters();
+                $observerJs
+              } catch (e) {}
+            })();
+        """.trimIndent()
+    }
 
-                if (!window.__udemyTvObserver && typeof MutationObserver !== 'undefined' && document.body) {
+    fun buildScriptBlockerJs(): String {
+        val observerJs = buildDomObserverJs("__udemyTvBlockerObserver", "cleanBlockedNodes")
+        return """
+            (function() {
+              try {
+                if (typeof window.gtag !== 'function') window.gtag = function() {};
+                if (typeof window.ga !== 'function') window.ga = function() {};
+                if (typeof window.fbq !== 'function') window.fbq = function() {};
+
+                var styleId = 'udemy-tv-blocker-style';
+                if (!document.getElementById(styleId)) {
+                  var style = document.createElement('style');
+                  style.id = styleId;
+                  style.type = 'text/css';
+                  style.appendChild(document.createTextNode(
+                    '#onetrust-consent-sdk, [id^="onetrust"], [class*="onetrust"], [data-purpose="cookie-consent"],' +
+                    '[data-purpose="smart-bar"], [class*="smart-bar--"], [data-purpose="app-download"],' +
+                    '#launcher, .intercom-lightweight-app {' +
+                    '  display: none !important; visibility: hidden !important;' +
+                    '}'
+                  ));
+                  (document.head || document.documentElement).appendChild(style);
+                }
+
+                function cleanBlockedNodes() {
+                  var i, el, parent;
+                  var removable = document.querySelectorAll(
+                    '#onetrust-consent-sdk, [id^="onetrust"], #launcher, .intercom-lightweight-app'
+                  );
+                  for (i = 0; i < removable.length; i++) {
+                    el = removable[i];
+                    parent = el.parentNode;
+                    if (parent) parent.removeChild(el);
+                  }
+                }
+
+                cleanBlockedNodes();
+                $observerJs
+              } catch (e) {}
+            })();
+        """.trimIndent()
+    }
+
+    private fun buildDomObserverJs(observerVar: String, callbackName: String): String {
+        return """
+                if (!window.$observerVar && typeof MutationObserver !== 'undefined' && document.body) {
                   var timer = null;
-                  window.__udemyTvObserver = new MutationObserver(function(mutations) {
+                  window.$observerVar = new MutationObserver(function(mutations) {
                     var hasAdded = false;
                     for (var i = 0; i < mutations.length; i++) {
                       if (mutations[i].addedNodes && mutations[i].addedNodes.length > 0) {
@@ -82,12 +119,10 @@ object PageCleanupScript {
                     }
                     if (!hasAdded) return;
                     if (timer) clearTimeout(timer);
-                    timer = setTimeout(cleanNodes, 150);
+                    timer = setTimeout($callbackName, 150);
                   });
-                  window.__udemyTvObserver.observe(document.body, { childList: true, subtree: true });
+                  window.$observerVar.observe(document.body, { childList: true, subtree: true });
                 }
-              } catch (e) {}
-            })();
         """.trimIndent()
     }
 

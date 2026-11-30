@@ -20,7 +20,33 @@ class PageCleanupScriptTest {
     }
 
     @Test
-    fun cleanupJsRemovesFooterAndUsesEs5Syntax() {
+    fun footerCleanupAlwaysRemovesFooterAndUsesEs5Syntax() {
+        val footerJs = PageCleanupScript.buildFooterCleanupJs()
+        assertTrue(footerJs.contains("footer"))
+        assertTrue(footerJs.contains("display: none !important"))
+        assertTrue(footerJs.contains("__udemyTvFooterObserver"))
+        assertTrue(footerJs.contains("MutationObserver"))
+        assertFalse(footerJs.contains("onetrust"))
+        assertFalse(footerJs.contains("gtag"))
+        assertFalse(footerJs.contains("?."))
+        assertFalse(footerJs.contains("??"))
+        assertFalse(footerJs.contains(".inert"))
+    }
+
+    @Test
+    fun scriptBlockerTargetsTrackingAndConsentWidgetsWithEs5Syntax() {
+        val blockerJs = PageCleanupScript.buildScriptBlockerJs()
+        assertTrue(blockerJs.contains("onetrust"))
+        assertTrue(blockerJs.contains("gtag"))
+        assertTrue(blockerJs.contains("__udemyTvBlockerObserver"))
+        assertTrue(blockerJs.contains("MutationObserver"))
+        assertFalse(blockerJs.contains("footer"))
+        assertFalse(blockerJs.contains("?."))
+        assertFalse(blockerJs.contains("??"))
+    }
+
+    @Test
+    fun cleanupJsCombinesFooterAndScriptBlockerWithEs5Syntax() {
         val js = PageCleanupScript.buildCleanupJs()
         assertTrue(js.contains("footer"))
         assertTrue(js.contains("display: none !important"))

@@ -3,15 +3,23 @@ package com.udemytv.app
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
+import android.view.ContextThemeWrapper
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -23,12 +31,18 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.ArrayAdapter
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import java.io.ByteArrayInputStream
+import java.io.File
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * TV-optimized single-activity WebView shell for Roku Udemy Business & global-login.
@@ -36,6 +50,13 @@ import java.io.ByteArrayInputStream
  * devices verify and launch cleanly without VerifyError/NoClassDefFoundError.
  */
 class MainActivity : Activity() {
+
+    private data class QuickMenuItem(
+        val label: String,
+        val isToggle: Boolean = false,
+        val checked: Boolean = false,
+        val onSelect: () -> Unit
+    )
 
     private lateinit var rootLayout: FrameLayout
     private lateinit var webView: WebView
@@ -50,11 +71,12 @@ class MainActivity : Activity() {
     private var customVideoView: View? = null
     private var customVideoCallback: WebChromeClient.CustomViewCallback? = null
 
-    private var cleanupEnabled = true
+    private var scriptsBlockerEnabled = true
     private var desktopFitViewport = true
     private var overscanSafeMargin = true
-    private var desktopUserAgent = true
     private var lastBackPressMs = 0L
+    private var pendingInstallApk: File? = null
+    private var activeUpdateDialog: AlertDialog? = null
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val hidePillRunnable = Runnable {
@@ -67,10 +89,12 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         try {
             val prefs = getPreferences(MODE_PRIVATE)
-            cleanupEnabled = prefs.getBoolean("cleanupEnabled", true)
+            scriptsBlockerEnabled = prefs.getBoolean(
+                "scriptsBlockerEnabled",
+                prefs.getBoolean("cleanupEnabled", true)
+            )
             desktopFitViewport = prefs.getBoolean("desktopFitViewport", true)
             overscanSafeMargin = prefs.getBoolean("overscanSafeMargin", true)
-            desktopUserAgent = prefs.getBoolean("desktopUserAgent", true)
 
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             enterImmersiveMode()
@@ -98,6 +122,11 @@ class MainActivity : Activity() {
         enterImmersiveMode()
         webView.onResume()
         popupWebView?.onResume()
+        val pending = pendingInstallApk
+        if (pending != null && pending.exists() && canInstallUnknownApps()) {
+            pendingInstallApk = null
+            launchApkInstaller(pending)
+        }
     }
 
     override fun onPause() {
@@ -110,6 +139,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        activeUpdateDialog?.dismiss()
+        activeUpdateDialog = null
         if (initialized) {
             cursorOverlay.stopMoving()
             destroyWebView(popupWebView)
@@ -146,7 +177,7 @@ class MainActivity : Activity() {
             return true
         }
 
-        if (cursorOverlay.cursorEnabled && cursorOverlay.handleKeyEvent(event)) {
+        if (cursorOverlay.handleKeyEvent(event)) {
             return true
         }
 
@@ -356,9 +387,7 @@ class MainActivity : Activity() {
             javaScriptCanOpenWindowsAutomatically = true
             cacheMode = WebSettings.LOAD_DEFAULT
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            if (desktopUserAgent) {
-                userAgentString = NavigationPolicy.DESKTOP_USER_AGENT
-            }
+            userAgentString = NavigationPolicy.DESKTOP_USER_AGENT
         }
 
         target.webViewClient = createWebViewClient()
@@ -371,7 +400,7 @@ class MainActivity : Activity() {
                 view: WebView,
                 request: WebResourceRequest
             ): WebResourceResponse? {
-                if (!cleanupEnabled) return null
+                if (!scriptsBlockerEnabled) return null
                 val url = request.url?.toString()
                 return if (RequestBlocker.shouldBlock(url, request.isForMainFrame)) {
                     WebResourceResponse(
@@ -529,8 +558,9 @@ class MainActivity : Activity() {
             PageCleanupScript.buildViewportScaleJs(desktopFitViewport, currentViewportWidthDp(target)),
             null
         )
-        if (cleanupEnabled) {
-            target.evaluateJavascript(PageCleanupScript.buildCleanupJs(), null)
+        target.evaluateJavascript(PageCleanupScript.buildFooterCleanupJs(), null)
+        if (scriptsBlockerEnabled) {
+            target.evaluateJavascript(PageCleanupScript.buildScriptBlockerJs(), null)
         }
     }
 
@@ -651,69 +681,439 @@ class MainActivity : Activity() {
     }
 
     private fun showQuickMenu() {
-        val items = arrayOf(
-            if (customVideoView != null) "Exit Fullscreen Video" else "Fullscreen Video",
-            if (cursorOverlay.cursorEnabled) "Switch to Native D-Pad Mode" else "Switch to Cursor Mode",
-            "Go to Roku Udemy Home",
-            "Go to Global Login",
-            if (cleanupEnabled) "Footer & Script Blocker: ON" else "Footer & Script Blocker: OFF",
-            if (desktopFitViewport) "Layout: Desktop Fit (1280px)" else "Layout: Large TV Zoom",
-            if (overscanSafeMargin) "TV Safe Margin (Overscan): ON" else "TV Safe Margin (Overscan): OFF",
-            if (desktopUserAgent) "User-Agent: Desktop Chrome" else "User-Agent: Device Default",
-            "Reload Page",
-            "Clear Cache & Reload"
-        )
-
-        AlertDialog.Builder(this)
-            .setTitle("Udemy TV Controls")
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> triggerVideoFullscreen()
-                    1 -> cursorOverlay.cursorEnabled = !cursorOverlay.cursorEnabled
-                    2 -> {
-                        closePopupWebView()
-                        webView.loadUrl(NavigationPolicy.ROKU_HOME_URL)
-                    }
-                    3 -> {
-                        closePopupWebView()
-                        webView.loadUrl(NavigationPolicy.GLOBAL_LOGIN_URL)
-                    }
-                    4 -> {
-                        cleanupEnabled = !cleanupEnabled
-                        savePref("cleanupEnabled", cleanupEnabled)
-                        activeWebView().reload()
-                    }
-                    5 -> {
-                        desktopFitViewport = !desktopFitViewport
-                        savePref("desktopFitViewport", desktopFitViewport)
+        val items = listOf(
+            QuickMenuItem(
+                label = if (customVideoView != null) "Exit Fullscreen Video" else "Fullscreen Video",
+                onSelect = { triggerVideoFullscreen() }
+            ),
+            QuickMenuItem(
+                label = "Go to Roku Udemy Home",
+                onSelect = {
+                    closePopupWebView()
+                    webView.loadUrl(NavigationPolicy.ROKU_HOME_URL)
+                }
+            ),
+            QuickMenuItem(
+                label = "Go to Global Login",
+                onSelect = {
+                    closePopupWebView()
+                    webView.loadUrl(NavigationPolicy.GLOBAL_LOGIN_URL)
+                }
+            ),
+            QuickMenuItem(
+                label = "Scripts Blocker",
+                isToggle = true,
+                checked = scriptsBlockerEnabled,
+                onSelect = {
+                    scriptsBlockerEnabled = !scriptsBlockerEnabled
+                    savePref("scriptsBlockerEnabled", scriptsBlockerEnabled)
+                    activeWebView().reload()
+                }
+            ),
+            QuickMenuItem(
+                label = if (desktopFitViewport) "Layout: Desktop Fit (1280px)" else "Layout: Large TV Zoom",
+                onSelect = {
+                    desktopFitViewport = !desktopFitViewport
+                    savePref("desktopFitViewport", desktopFitViewport)
+                    applyPageOptimizations(activeWebView(), activeWebView().url)
+                }
+            ),
+            QuickMenuItem(
+                label = "TV Safe Margin (Overscan)",
+                isToggle = true,
+                checked = overscanSafeMargin,
+                onSelect = {
+                    overscanSafeMargin = !overscanSafeMargin
+                    savePref("overscanSafeMargin", overscanSafeMargin)
+                    applyOverscanPadding()
+                    rootLayout.post {
                         applyPageOptimizations(activeWebView(), activeWebView().url)
                     }
-                    6 -> {
-                        overscanSafeMargin = !overscanSafeMargin
-                        savePref("overscanSafeMargin", overscanSafeMargin)
-                        applyOverscanPadding()
-                        rootLayout.post {
-                            applyPageOptimizations(activeWebView(), activeWebView().url)
-                        }
-                    }
-                    7 -> {
-                        desktopUserAgent = !desktopUserAgent
-                        savePref("desktopUserAgent", desktopUserAgent)
-                        webView.settings.userAgentString = if (desktopUserAgent) {
-                            NavigationPolicy.DESKTOP_USER_AGENT
-                        } else {
-                            WebSettings.getDefaultUserAgent(this)
-                        }
-                        webView.reload()
-                    }
-                    8 -> activeWebView().reload()
-                    9 -> {
-                        webView.clearCache(true)
-                        webView.reload()
-                    }
                 }
+            ),
+            QuickMenuItem(
+                label = "Reload Page",
+                onSelect = { activeWebView().reload() }
+            ),
+            QuickMenuItem(
+                label = "Clear Cache & Reload",
+                onSelect = {
+                    webView.clearCache(true)
+                    webView.reload()
+                }
+            ),
+            QuickMenuItem(
+                label = "Check for Updates",
+                onSelect = { checkForUpdates() }
+            )
+        )
+
+        val themedContext = tvDialogContext()
+        val density = themedContext.resources.displayMetrics.density
+        val padH = (20 * density).toInt()
+        val padV = (12 * density).toInt()
+        val minRowHeight = (48 * density).toInt()
+        val switchGap = (12 * density).toInt()
+        val textColor = resolveDialogTextColor(themedContext)
+
+        val adapter = object : ArrayAdapter<QuickMenuItem>(themedContext, 0, items) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val item = getItem(position)!!
+                val row = (convertView as? LinearLayout) ?: LinearLayout(themedContext).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = minRowHeight
+                    setPadding(padH, padV, padH, padV)
+                    descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+
+                    val labelView = TextView(themedContext).apply {
+                        textSize = 16f
+                        setTextColor(textColor)
+                    }
+                    addView(
+                        labelView,
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    )
+
+                    val toggle = object : Switch(themedContext) {
+                        override fun onTouchEvent(ev: MotionEvent): Boolean = false
+                    }.apply {
+                        isFocusable = false
+                        isFocusableInTouchMode = false
+                        isClickable = false
+                    }
+                    val toggleParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        marginStart = switchGap
+                    }
+                    addView(toggle, toggleParams)
+                }
+
+                val labelView = row.getChildAt(0) as TextView
+                val toggle = row.getChildAt(1) as Switch
+                labelView.text = item.label
+                if (item.isToggle) {
+                    toggle.visibility = View.VISIBLE
+                    toggle.isChecked = item.checked
+                    toggle.jumpDrawablesToCurrentState()
+                } else {
+                    toggle.visibility = View.GONE
+                }
+                return row
+            }
+        }
+
+        AlertDialog.Builder(themedContext)
+            .setTitle("Udemy TV Controls")
+            .setAdapter(adapter) { _, which ->
+                items.getOrNull(which)?.onSelect?.invoke()
             }
             .show()
+    }
+
+    private fun checkForUpdates() {
+        if (isFinishing || isDestroyed) return
+        val currentVersion = currentInstalledVersion()
+        val cancelled = AtomicBoolean(false)
+        val themedContext = tvDialogContext()
+
+        val progressDialog = AlertDialog.Builder(themedContext)
+            .setTitle("Check for Updates")
+            .setMessage("Checking GitHub Releases (current: v$currentVersion)...")
+            .setNegativeButton("Cancel") { _, _ -> cancelled.set(true) }
+            .setOnCancelListener { cancelled.set(true) }
+            .show()
+        activeUpdateDialog = progressDialog
+
+        Thread {
+            try {
+                val result = AppUpdater.checkLatestRelease(currentVersion)
+                runOnUiThread {
+                    if (cancelled.get() || isFinishing || isDestroyed) return@runOnUiThread
+                    progressDialog.dismiss()
+                    if (activeUpdateDialog === progressDialog) activeUpdateDialog = null
+                    handleUpdateCheckResult(result)
+                }
+            } catch (t: Throwable) {
+                Log.w("UdemyTV", "Update check failed", t)
+                runOnUiThread {
+                    if (cancelled.get() || isFinishing || isDestroyed) return@runOnUiThread
+                    progressDialog.dismiss()
+                    if (activeUpdateDialog === progressDialog) activeUpdateDialog = null
+                    showUpdateDialog(
+                        AlertDialog.Builder(tvDialogContext())
+                            .setTitle("Update Check Failed")
+                            .setMessage("Could not check GitHub Releases:\n${t.message ?: "Network error"}")
+                            .setPositiveButton("Retry") { _, _ -> checkForUpdates() }
+                            .setNegativeButton("Close", null)
+                            .create()
+                    )
+                }
+            }
+        }.start()
+    }
+
+    private fun handleUpdateCheckResult(result: AppUpdater.CheckResult) {
+        when (result) {
+            is AppUpdater.CheckResult.UpToDate -> {
+                val msg = if (result.latestVersion == null) {
+                    "No published releases were found on GitHub yet.\n\nInstalled version: v${result.currentVersion}"
+                } else {
+                    "You are already on the latest version (v${result.currentVersion})."
+                }
+                showUpdateDialog(
+                    AlertDialog.Builder(tvDialogContext())
+                        .setTitle("Up to Date")
+                        .setMessage(msg)
+                        .setPositiveButton("OK", null)
+                        .create()
+                )
+            }
+            is AppUpdater.CheckResult.UpdateAvailable -> {
+                val release = result.release
+                val sizeLabel = if (release.apkSizeBytes > 0L) {
+                    String.format(Locale.US, "\nPackage size: %.2f MB", release.apkSizeBytes / (1024.0 * 1024.0))
+                } else {
+                    ""
+                }
+                val notesPreview = release.releaseNotes
+                    .takeIf { it.isNotBlank() }
+                    ?.let { notes ->
+                        val trimmed = if (notes.length > 300) notes.take(300) + "..." else notes
+                        "\n\nRelease notes:\n$trimmed"
+                    } ?: ""
+                val message = "Installed: v${result.currentVersion}\n" +
+                    "Latest: v${release.versionName}$sizeLabel$notesPreview"
+
+                showUpdateDialog(
+                    AlertDialog.Builder(tvDialogContext())
+                        .setTitle("Update Available")
+                        .setMessage(message)
+                        .setPositiveButton("Install Update") { _, _ ->
+                            downloadAndInstallUpdate(release)
+                        }
+                        .setNegativeButton("Later", null)
+                        .create()
+                )
+            }
+        }
+    }
+
+    private fun downloadAndInstallUpdate(release: AppUpdater.ReleaseInfo) {
+        if (isFinishing || isDestroyed) return
+        val themedContext = tvDialogContext()
+        val density = themedContext.resources.displayMetrics.density
+        val pad = (20 * density).toInt()
+        val cancelled = AtomicBoolean(false)
+
+        val statusView = TextView(themedContext).apply {
+            text = "Downloading v${release.versionName}..."
+            textSize = 15f
+            setTextColor(resolveDialogTextColor(themedContext))
+        }
+        val progressBar = ProgressBar(
+            themedContext,
+            null,
+            android.R.attr.progressBarStyleHorizontal
+        ).apply {
+            max = 100
+            isIndeterminate = release.apkSizeBytes <= 0L
+            progress = 0
+        }
+        val container = LinearLayout(themedContext).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, pad / 2)
+            addView(statusView)
+            addView(
+                progressBar,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = (12 * density).toInt()
+                }
+            )
+        }
+
+        val downloadDialog = AlertDialog.Builder(themedContext)
+            .setTitle("Downloading Update")
+            .setView(container)
+            .setCancelable(false)
+            .setNegativeButton("Cancel") { _, _ -> cancelled.set(true) }
+            .show()
+        activeUpdateDialog = downloadDialog
+
+        Thread {
+            try {
+                val updatesDir = ApkFileProvider.updatesDir(applicationContext)
+                var lastUiUpdateMs = 0L
+                val apkFile = AppUpdater.downloadApk(
+                    release = release,
+                    updatesDir = updatesDir,
+                    isCancelled = { cancelled.get() },
+                    onProgress = { downloaded, total ->
+                        val now = SystemClock.uptimeMillis()
+                        if (now - lastUiUpdateMs < 120L && downloaded < total) return@downloadApk
+                        lastUiUpdateMs = now
+                        runOnUiThread {
+                            if (cancelled.get() || isFinishing || isDestroyed) return@runOnUiThread
+                            val downloadedMb = downloaded / (1024.0 * 1024.0)
+                            if (total > 0L) {
+                                val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
+                                val totalMb = total / (1024.0 * 1024.0)
+                                progressBar.isIndeterminate = false
+                                progressBar.progress = pct
+                                statusView.text = String.format(
+                                    Locale.US,
+                                    "Downloading v%s... %d%% (%.2f / %.2f MB)",
+                                    release.versionName,
+                                    pct,
+                                    downloadedMb,
+                                    totalMb
+                                )
+                            } else {
+                                progressBar.isIndeterminate = true
+                                statusView.text = String.format(
+                                    Locale.US,
+                                    "Downloading v%s... %.2f MB",
+                                    release.versionName,
+                                    downloadedMb
+                                )
+                            }
+                        }
+                    }
+                )
+                runOnUiThread {
+                    if (cancelled.get() || isFinishing || isDestroyed) return@runOnUiThread
+                    downloadDialog.dismiss()
+                    if (activeUpdateDialog === downloadDialog) activeUpdateDialog = null
+                    installApk(apkFile)
+                }
+            } catch (t: Throwable) {
+                Log.w("UdemyTV", "Update download failed", t)
+                runOnUiThread {
+                    downloadDialog.dismiss()
+                    if (activeUpdateDialog === downloadDialog) activeUpdateDialog = null
+                    if (cancelled.get() || isFinishing || isDestroyed) return@runOnUiThread
+                    showUpdateDialog(
+                        AlertDialog.Builder(tvDialogContext())
+                            .setTitle("Download Failed")
+                            .setMessage("Could not download v${release.versionName}:\n${t.message ?: "Network error"}")
+                            .setPositiveButton("Retry") { _, _ -> downloadAndInstallUpdate(release) }
+                            .setNegativeButton("Close", null)
+                            .create()
+                    )
+                }
+            }
+        }.start()
+    }
+
+    private fun installApk(apkFile: File) {
+        if (!apkFile.exists()) {
+            Toast.makeText(this, "Update APK file missing", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (!canInstallUnknownApps()) {
+            pendingInstallApk = apkFile
+            showUpdateDialog(
+                AlertDialog.Builder(tvDialogContext())
+                    .setTitle("Permission Required")
+                    .setMessage(
+                        "To install the update, allow \"Install unknown apps\" for Udemy TV in Settings, then return to this screen."
+                    )
+                    .setPositiveButton("Open Settings") { _, _ ->
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            try {
+                                startActivity(OreoInstallHelper.createUnknownSourcesIntent(packageName))
+                            } catch (_: ActivityNotFoundException) {
+                                Toast.makeText(
+                                    this,
+                                    "Enable 'Install unknown apps' for Udemy TV in device Settings.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    }
+                    .setNegativeButton("Cancel") { _, _ ->
+                        pendingInstallApk = null
+                    }
+                    .create()
+            )
+            return
+        }
+        launchApkInstaller(apkFile)
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        val apkUri: Uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            ApkFileProvider.uriFor(this, apkFile)
+        } else {
+            apkFile.parentFile?.setExecutable(true, false)
+            apkFile.setReadable(true, false)
+            Uri.fromFile(apkFile)
+        }
+
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(apkUri, ApkFileProvider.APK_MIME_TYPE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+        try {
+            startActivity(intent)
+        } catch (t: Throwable) {
+            Log.e("UdemyTV", "Failed to launch APK installer", t)
+            Toast.makeText(
+                this,
+                "Unable to launch installer: ${t.message ?: "No installer found"}",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun canInstallUnknownApps(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            OreoInstallHelper.canRequestPackageInstalls(this)
+        } else {
+            true
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun currentInstalledVersion(): String {
+        return try {
+            packageManager.getPackageInfo(packageName, 0).versionName?.takeIf { it.isNotBlank() } ?: "1.0.0"
+        } catch (_: Throwable) {
+            "1.0.0"
+        }
+    }
+
+    private fun tvDialogContext(): Context {
+        return ContextThemeWrapper(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+    }
+
+    private fun showUpdateDialog(dialog: AlertDialog) {
+        if (isFinishing || isDestroyed) return
+        activeUpdateDialog?.dismiss()
+        activeUpdateDialog = dialog
+        dialog.setOnDismissListener {
+            if (activeUpdateDialog === dialog) activeUpdateDialog = null
+        }
+        dialog.show()
+    }
+
+    private fun resolveDialogTextColor(context: Context): Int {
+        val attrs = context.obtainStyledAttributes(
+            intArrayOf(android.R.attr.textColorAlertDialogListItem)
+        )
+        return try {
+            attrs.getColor(0, Color.WHITE)
+        } finally {
+            attrs.recycle()
+        }
     }
 
     private fun savePref(key: String, value: Boolean) {
@@ -744,5 +1144,27 @@ class MainActivity : Activity() {
         target.stopLoading()
         (target.parent as? ViewGroup)?.removeView(target)
         target.destroy()
+    }
+
+    /**
+     * Isolated helper for API 26+ unknown-sources install APIs so older Fire OS 5 (API 22)
+     * devices never verify API 26 symbols when loading MainActivity.
+     */
+    private object OreoInstallHelper {
+        fun canRequestPackageInstalls(context: Context): Boolean {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.packageManager.canRequestPackageInstalls()
+            } else {
+                true
+            }
+        }
+
+        fun createUnknownSourcesIntent(packageName: String): Intent {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
+            } else {
+                Intent(Settings.ACTION_SECURITY_SETTINGS)
+            }
+        }
     }
 }

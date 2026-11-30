@@ -19,18 +19,6 @@ import android.view.View
  */
 class CursorOverlayView(context: Context) : View(context) {
 
-    var cursorEnabled: Boolean = true
-        set(value) {
-            field = value
-            if (!value) {
-                stopMoving()
-                cursorVisible = false
-            } else {
-                wakeCursor()
-            }
-            invalidate()
-        }
-
     var onEdgeScroll: ((deltaY: Int, cursorX: Float, cursorY: Float) -> Unit)? = null
     var onCursorActivity: (() -> Unit)? = null
     var tapDispatchViewProvider: (() -> View?)? = null
@@ -68,7 +56,7 @@ class CursorOverlayView(context: Context) : View(context) {
 
     private val moveRunnable = object : Runnable {
         override fun run() {
-            if (!cursorEnabled || activeDirectionKey == 0) return
+            if (activeDirectionKey == 0) return
             moveTicks++
             val baseStep = 7f * density
             val boost = (moveTicks.coerceAtMost(14) * 1.4f) * density
@@ -96,7 +84,7 @@ class CursorOverlayView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        if (!cursorEnabled || !cursorVisible || width <= 0 || height <= 0) return
+        if (!cursorVisible || width <= 0 || height <= 0) return
 
         val radius = (if (pressed) 9f else 11f) * density
         canvas.drawCircle(cursorX, cursorY, radius + 2f * density, outerPaint)
@@ -105,8 +93,6 @@ class CursorOverlayView(context: Context) : View(context) {
     }
 
     fun handleKeyEvent(event: KeyEvent): Boolean {
-        if (!cursorEnabled) return false
-
         val code = event.keyCode
         if (isDirectionKey(code)) {
             when (event.action) {
