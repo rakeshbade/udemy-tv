@@ -29,6 +29,30 @@ on:
         default: ''
         type: string
 
+  # Called automatically by ci.yml after a successful push to main
+  workflow_call:
+    inputs:
+      bump:
+        description: 'Version bump type'
+        required: false
+        default: 'minor'
+        type: string
+      custom_version:
+        description: 'Custom semantic version, used only when bump=custom'
+        required: false
+        default: ''
+        type: string
+      prerelease:
+        description: 'Mark GitHub Release as pre-release'
+        required: false
+        default: false
+        type: boolean
+      release_notes:
+        description: 'Optional extra notes to prepend to generated release notes'
+        required: false
+        default: ''
+        type: string
+
 permissions:
   contents: write
 

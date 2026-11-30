@@ -72,3 +72,17 @@ jobs:
         with:
           name: udemy-tv-ci-apk
           path: app/build/outputs/apk/release/app-release.apk
+
+  # Auto-publish a minor release for every successful push to main
+  auto-release:
+    name: Auto Publish Minor Release
+    needs: build-and-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/release.yml
+    with:
+      bump: minor
+      prerelease: false
+      release_notes: ''
+      custom_version: ''
+    permissions:
+      contents: write
