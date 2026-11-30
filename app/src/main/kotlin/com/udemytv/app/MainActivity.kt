@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.InputType
 import android.util.Log
 import android.view.ContextThemeWrapper
 import android.view.Gravity
@@ -32,7 +33,9 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.ArrayAdapter
+import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -74,6 +77,13 @@ class MainActivity : Activity() {
     private var scriptsBlockerEnabled = true
     private var desktopFitViewport = true
     private var overscanSafeMargin = true
+    private var castReceiverEnabled = true
+    private var castChannelId = ""
+    private var castServer: CastServer? = null
+    private var castRelayClient: CastRelayClient? = null
+    private var pendingCastAutoPlay = false
+    private var pendingCastFullscreen = false
+    private var pendingCastDeadlineMs = 0L
     private var lastBackPressMs = 0L
     private var pendingInstallApk: File? = null
     private var activeUpdateDialog: AlertDialog? = null
@@ -95,6 +105,12 @@ class MainActivity : Activity() {
             )
             desktopFitViewport = prefs.getBoolean("desktopFitViewport", true)
             overscanSafeMargin = prefs.getBoolean("overscanSafeMargin", true)
+            castReceiverEnabled = prefs.getBoolean("castReceiverEnabled", true)
+            castChannelId = prefs.getString("castChannelId", null)
+                ?.takeIf { CastProtocol.isValidChannelId(it) }
+                ?: CastProtocol.generateChannelId().also {
+                    prefs.edit().putString("castChannelId", it).apply()
+                }
 
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             enterImmersiveMode()
@@ -104,16 +120,27 @@ class MainActivity : Activity() {
             configureWebView(webView, isPopup = false)
             initialized = true
 
-            val startUrl = intent?.dataString?.takeIf {
-                NavigationPolicy.classifyUrl(it) == NavigationPolicy.UrlAction.LOAD_IN_WEBVIEW
-            } ?: NavigationPolicy.ROKU_HOME_URL
-
-            webView.loadUrl(startUrl)
+            val incomingUrl = extractIncomingUrl(intent)
+            if (incomingUrl != null) {
+                scheduleCastAutoPlay(autoPlay = true, fullscreen = true)
+            }
+            webView.loadUrl(incomingUrl ?: NavigationPolicy.ROKU_HOME_URL)
+            if (castReceiverEnabled) {
+                startCastServices()
+            }
             schedulePillFade()
         } catch (t: Throwable) {
             Log.e("UdemyTV", "Startup failure", t)
             showStartupError(t)
         }
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (!initialized) return
+        val incomingUrl = extractIncomingUrl(intent) ?: return
+        openCastUrl(incomingUrl, autoPlay = true, fullscreen = true)
     }
 
     override fun onResume() {
@@ -139,6 +166,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        stopCastServices()
         activeUpdateDialog?.dismiss()
         activeUpdateDialog = null
         if (initialized) {
@@ -562,6 +590,9 @@ class MainActivity : Activity() {
         if (scriptsBlockerEnabled) {
             target.evaluateJavascript(PageCleanupScript.buildScriptBlockerJs(), null)
         }
+        if (pendingCastAutoPlay) {
+            attemptCastAutoPlay(target)
+        }
     }
 
     private fun applyOverscanPadding() {
@@ -732,6 +763,30 @@ class MainActivity : Activity() {
                 }
             ),
             QuickMenuItem(
+                label = "Cast Receiver",
+                isToggle = true,
+                checked = castReceiverEnabled,
+                onSelect = {
+                    castReceiverEnabled = !castReceiverEnabled
+                    savePref("castReceiverEnabled", castReceiverEnabled)
+                    if (castReceiverEnabled) {
+                        startCastServices()
+                        Toast.makeText(this, "Cast Receiver enabled", Toast.LENGTH_SHORT).show()
+                    } else {
+                        stopCastServices()
+                        Toast.makeText(this, "Cast Receiver disabled", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            ),
+            QuickMenuItem(
+                label = "Cast from Phone (QR / URL)",
+                onSelect = { showCastDialog() }
+            ),
+            QuickMenuItem(
+                label = "Enter URL",
+                onSelect = { showEnterUrlDialog() }
+            ),
+            QuickMenuItem(
                 label = "Reload Page",
                 onSelect = { activeWebView().reload() }
             ),
@@ -811,6 +866,233 @@ class MainActivity : Activity() {
                 items.getOrNull(which)?.onSelect?.invoke()
             }
             .show()
+    }
+
+    private fun startCastServices() {
+        if (castServer == null) {
+            castServer = CastServer { cmd ->
+                runOnUiThread { handleCastCommand(cmd) }
+            }.also { server ->
+                try {
+                    server.start()
+                } catch (t: Throwable) {
+                    Log.w("UdemyTV", "CastServer failed to start", t)
+                }
+            }
+        }
+        if (castRelayClient == null) {
+            castRelayClient = CastRelayClient { cmd ->
+                runOnUiThread { handleCastCommand(cmd) }
+            }
+        }
+        castRelayClient?.start(castChannelId)
+    }
+
+    private fun stopCastServices() {
+        castServer?.stop()
+        castServer = null
+        castRelayClient?.stop()
+        castRelayClient = null
+    }
+
+    private fun handleCastCommand(cmd: CastProtocol.CastCommand) {
+        if (!initialized || isFinishing || isDestroyed) return
+        when (cmd) {
+            is CastProtocol.CastCommand.OpenUrl -> {
+                activeUpdateDialog?.dismiss()
+                openCastUrl(cmd.url, cmd.autoPlay, cmd.fullscreen)
+            }
+            is CastProtocol.CastCommand.RemoteAction -> {
+                when (cmd.action) {
+                    "fullscreen" -> triggerVideoFullscreen()
+                    "reload" -> activeWebView().reload()
+                    else -> activeWebView().evaluateJavascript(
+                        PageCleanupScript.buildMediaKeyJs(cmd.action),
+                        null
+                    )
+                }
+            }
+        }
+    }
+
+    private fun openCastUrl(url: String, autoPlay: Boolean, fullscreen: Boolean) {
+        if (NavigationPolicy.classifyUrl(url) != NavigationPolicy.UrlAction.LOAD_IN_WEBVIEW) return
+        if (customVideoView != null) {
+            exitFullscreenVideo()
+        }
+        closePopupWebView()
+        scheduleCastAutoPlay(autoPlay, fullscreen)
+        webView.loadUrl(url)
+    }
+
+    private fun scheduleCastAutoPlay(autoPlay: Boolean, fullscreen: Boolean) {
+        pendingCastAutoPlay = autoPlay
+        pendingCastFullscreen = fullscreen
+        pendingCastDeadlineMs = if (autoPlay) SystemClock.uptimeMillis() + 20_000L else 0L
+    }
+
+    private fun attemptCastAutoPlay(target: WebView) {
+        if (!pendingCastAutoPlay || isFinishing || isDestroyed) return
+        if (SystemClock.uptimeMillis() > pendingCastDeadlineMs) {
+            pendingCastAutoPlay = false
+            return
+        }
+        target.evaluateJavascript(PageCleanupScript.buildAutoPlayVideoJs()) { raw ->
+            val result = raw?.trim()?.removeSurrounding("\"") ?: "none"
+            if (result == "playing") {
+                val wantFullscreen = pendingCastFullscreen
+                pendingCastAutoPlay = false
+                if (wantFullscreen && customVideoView == null) {
+                    uiHandler.postDelayed({
+                        if (!isFinishing && !isDestroyed && customVideoView == null) {
+                            triggerVideoFullscreen()
+                        }
+                    }, 900L)
+                }
+            } else if (pendingCastAutoPlay && SystemClock.uptimeMillis() < pendingCastDeadlineMs) {
+                uiHandler.postDelayed({
+                    if (pendingCastAutoPlay && !isFinishing && !isDestroyed) {
+                        attemptCastAutoPlay(activeWebView())
+                    }
+                }, 700L)
+            }
+        }
+    }
+
+    private fun extractIncomingUrl(intent: Intent?): String? {
+        if (intent == null) return null
+        val dataUrl = intent.dataString?.takeIf {
+            NavigationPolicy.classifyUrl(it) == NavigationPolicy.UrlAction.LOAD_IN_WEBVIEW
+        }
+        if (dataUrl != null) return dataUrl
+        if (intent.action == Intent.ACTION_SEND) {
+            return CastProtocol.extractFirstWebUrl(intent.getStringExtra(Intent.EXTRA_TEXT))
+        }
+        return null
+    }
+
+    private fun showCastDialog() {
+        if (isFinishing || isDestroyed) return
+        val themedContext = tvDialogContext()
+
+        if (!castReceiverEnabled) {
+            showUpdateDialog(
+                AlertDialog.Builder(themedContext)
+                    .setTitle("Cast from Phone")
+                    .setMessage(
+                        "Cast Receiver is currently OFF.\n\nTurn it ON to cast from your phone over Wi-Fi or cellular, or enter a URL directly on the TV."
+                    )
+                    .setPositiveButton("Turn On & Show QR") { _, _ ->
+                        castReceiverEnabled = true
+                        savePref("castReceiverEnabled", true)
+                        startCastServices()
+                        showCastDialog()
+                    }
+                    .setNeutralButton("Enter URL on TV") { _, _ -> showEnterUrlDialog() }
+                    .setNegativeButton("Close", null)
+                    .create()
+            )
+            return
+        }
+
+        val remoteUrl = CastProtocol.buildRemoteCastUrl(castChannelId)
+        val localUrl = castServer?.localUrl() ?: "Unavailable (connect TV to Wi-Fi)"
+        val density = themedContext.resources.displayMetrics.density
+        val pad = (18 * density).toInt()
+        val qrPx = (220 * density).toInt()
+        val textColor = resolveDialogTextColor(themedContext)
+
+        val qrView = ImageView(themedContext).apply {
+            setImageBitmap(QrCodeGenerator.encodeToBitmap(remoteUrl, qrPx))
+            setBackgroundColor(Color.WHITE)
+            val qrPad = (8 * density).toInt()
+            setPadding(qrPad, qrPad, qrPad, qrPad)
+        }
+        val infoView = TextView(themedContext).apply {
+            textSize = 14f
+            setTextColor(textColor)
+            text = "Scan QR to cast from any network (Wi-Fi or 5G/LTE):\n$remoteUrl\n\n" +
+                "Same Wi-Fi direct URL:\n$localUrl\n\n" +
+                "Channel code: $castChannelId"
+        }
+
+        val content = LinearLayout(themedContext).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(pad, pad / 2, pad, pad / 2)
+            addView(qrView, LinearLayout.LayoutParams(qrPx, qrPx))
+            addView(
+                infoView,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = (14 * density).toInt()
+                }
+            )
+        }
+        val scroll = ScrollView(themedContext).apply { addView(content) }
+
+        showUpdateDialog(
+            AlertDialog.Builder(themedContext)
+                .setTitle("Cast from Phone")
+                .setView(scroll)
+                .setPositiveButton("Enter URL on TV") { _, _ -> showEnterUrlDialog() }
+                .setNeutralButton("New Code") { _, _ ->
+                    castChannelId = CastProtocol.generateChannelId()
+                    getPreferences(MODE_PRIVATE).edit().putString("castChannelId", castChannelId).apply()
+                    if (castReceiverEnabled) {
+                        castRelayClient?.start(castChannelId)
+                    }
+                    showCastDialog()
+                }
+                .setNegativeButton("Close", null)
+                .create()
+        )
+    }
+
+    private fun showEnterUrlDialog() {
+        if (isFinishing || isDestroyed) return
+        val themedContext = tvDialogContext()
+        val density = themedContext.resources.displayMetrics.density
+        val pad = (20 * density).toInt()
+        val input = EditText(themedContext).apply {
+            hint = "https://roku.udemy.com/course/..."
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            isSingleLine = true
+            setTextColor(resolveDialogTextColor(themedContext))
+            setHintTextColor(Color.GRAY)
+        }
+        val container = FrameLayout(themedContext).apply {
+            setPadding(pad, pad / 2, pad, pad / 2)
+            addView(
+                input,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+
+        showUpdateDialog(
+            AlertDialog.Builder(themedContext)
+                .setTitle("Open Course / Video URL")
+                .setView(container)
+                .setPositiveButton("Play on TV") { _, _ ->
+                    val raw = input.text?.toString()?.trim()
+                    if (NavigationPolicy.classifyUrl(raw) == NavigationPolicy.UrlAction.LOAD_IN_WEBVIEW) {
+                        openCastUrl(raw!!, autoPlay = true, fullscreen = true)
+                    } else {
+                        Toast.makeText(
+                            this,
+                            "Enter a valid http:// or https:// URL",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .create()
+        )
     }
 
     private fun checkForUpdates() {

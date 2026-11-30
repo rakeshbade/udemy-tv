@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Udemy TV Cast</title>
+  <style>
+    body{font-family:system-ui,-apple-system,sans-serif;background:#111216;color:#f4f4f6;margin:0;padding:20px;display:flex;justify-content:center}
+    .card{width:100%;max-width:440px;background:#1c1d22;border-radius:14px;padding:20px;box-sizing:border-box}
+    h1{font-size:20px;margin:0 0 6px}
+    p{color:#a8aab3;font-size:14px;margin:0 0 16px}
+    label.field{display:block;font-size:12px;color:#a8aab3;margin:12px 0 4px}
+    input[type="url"],input[type="text"]{width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:1px solid #353742;background:#111216;color:#fff;font-size:15px}
+    .row{display:flex;gap:10px;margin-top:12px;flex-wrap:wrap}
+    button{flex:1;min-width:110px;padding:12px;border:0;border-radius:10px;font-size:15px;font-weight:600;cursor:pointer;background:#2e303a;color:#fff}
+    button.primary{background:#a435f0;flex-basis:100%}
+    label.chk{display:flex;align-items:center;gap:8px;margin-top:12px;font-size:14px;color:#d2d4dc}
+    .status{margin-top:12px;font-size:13px;min-height:18px;color:#8be9a8}
+    .err{color:#ff8080}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Udemy TV Cast</h1>
+    <p>Works over any network (Wi-Fi or cellular data)</p>
+
+    <label class="field" for="channel">TV Channel Code</label>
+    <input id="channel" type="text" placeholder="utv-xxxxxxxxxxxxxxxx">
+
+    <label class="field" for="url">Udemy Course or Video URL</label>
+    <input id="url" type="url" placeholder="https://roku.udemy.com/course/...">
+
+    <label class="chk"><input id="fs" type="checkbox" checked> Auto-play &amp; Fullscreen</label>
+
+    <div class="row">
+      <button class="primary" onclick="sendUrl()">Play on TV</button>
+      <button onclick="sendAction('play_pause')">Play / Pause</button>
+      <button onclick="sendAction('rw')">-10s</button>
+      <button onclick="sendAction('ff')">+10s</button>
+      <button onclick="sendAction('fullscreen')">Fullscreen</button>
+      <button onclick="sendAction('reload')">Reload</button>
+    </div>
+
+    <div id="status" class="status"></div>
+  </div>
+
+  <script>
+    const channelInput = document.getElementById('channel');
+    const urlInput = document.getElementById('url');
+    const statusEl = document.getElementById('status');
+    const STORAGE_KEY = 'udemy_tv_channel';
+
+    (function initChannel() {
+      const hashCode = (window.location.hash || '').replace(/^#/, '').trim();
+      if (/^utv-[0-9a-f]{16}$/i.test(hashCode)) {
+        channelInput.value = hashCode.toLowerCase();
+        localStorage.setItem(STORAGE_KEY, channelInput.value);
+      } else {
+        const saved = localStorage.getItem(STORAGE_KEY);
+        if (saved) channelInput.value = saved;
+      }
+    })();
+
+    channelInput.addEventListener('change', () => {
+      const v = channelInput.value.trim().toLowerCase();
+      if (v) localStorage.setItem(STORAGE_KEY, v);
+    });
+
+    async function postPayload(payload) {
+      const ch = channelInput.value.trim().toLowerCase();
+      if (!/^utv-[0-9a-f]{16}$/.test(ch)) {
+        statusEl.className = 'status err';
+        statusEl.textContent = 'Enter a valid TV channel code (utv-...)';
+        return;
+      }
+      localStorage.setItem(STORAGE_KEY, ch);
+      statusEl.className = 'status';
+      statusEl.textContent = 'Sending...';
+      try {
+        const resp = await fetch('https://ntfy.sh/' + encodeURIComponent(ch), {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+          body: JSON.stringify(payload)
+        });
+        if (!resp.ok) throw new Error('Relay error HTTP ' + resp.status);
+        statusEl.textContent = 'Sent to TV!';
+      } catch (e) {
+        statusEl.className = 'status err';
+        statusEl.textContent = e.message || 'Failed to send';
+      }
+    }
+
+    function sendUrl() {
+      const u = urlInput.value.trim();
+      if (!/^https?:\/\//i.test(u)) {
+        statusEl.className = 'status err';
+        statusEl.textContent = 'Enter a valid https:// or http:// URL';
+        return;
+      }
+      postPayload({
+        url: u,
+        autoPlay: true,
+        fullscreen: document.getElementById('fs').checked
+      });
+    }
+
+    function sendAction(action) {
+      postPayload({ action });
+    }
+  </script>
+</body>
+</html>

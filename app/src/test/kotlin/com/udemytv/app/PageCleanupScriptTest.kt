@@ -76,6 +76,10 @@ class PageCleanupScriptTest {
         assertTrue(fsJs.contains("btn:"))
         assertFalse(fsJs.contains("?."))
         assertFalse(fsJs.contains("??"))
+        val autoPlayJs = PageCleanupScript.buildAutoPlayVideoJs()
+        assertTrue(autoPlayJs.contains("v.play()"))
+        assertFalse(autoPlayJs.contains("?."))
+        assertFalse(autoPlayJs.contains("??"))
     }
 
     @Test

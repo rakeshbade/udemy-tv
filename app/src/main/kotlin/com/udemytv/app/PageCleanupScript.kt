@@ -301,4 +301,31 @@ object PageCleanupScript {
             })();
         """.trimIndent()
     }
+
+    fun buildAutoPlayVideoJs(): String {
+        return """
+            (function() {
+              try {
+                var videos = document.querySelectorAll('video');
+                if (!videos || videos.length === 0) return 'none';
+                for (var i = 0; i < videos.length; i++) {
+                  var v = videos[i];
+                  var r = v.getBoundingClientRect();
+                  if (r.width > 0 && r.height > 0) {
+                    if (v.paused) {
+                      var p = v.play();
+                      if (p && typeof p.catch === 'function') {
+                        p.catch(function() {});
+                      }
+                    }
+                    return 'playing';
+                  }
+                }
+                return 'none';
+              } catch (e) {
+                return 'none';
+              }
+            })();
+        """.trimIndent()
+    }
 }
