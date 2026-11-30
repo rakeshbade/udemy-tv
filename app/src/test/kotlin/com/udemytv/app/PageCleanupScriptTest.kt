@@ -1,5 +1,6 @@
 package com.udemytv.app
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -49,5 +50,12 @@ class PageCleanupScriptTest {
         assertTrue(fsJs.contains("btn:"))
         assertFalse(fsJs.contains("?."))
         assertFalse(fsJs.contains("??"))
+    }
+
+    @Test
+    fun desktopScaleClampsBoundsAndFallsBackForInvalidWidth() {
+        assertEquals(0.75f, PageCleanupScript.computeDesktopScale(0f), 0.0001f)
+        assertEquals(0.35f, PageCleanupScript.computeDesktopScale(200f), 0.0001f)
+        assertEquals(1.5f, PageCleanupScript.computeDesktopScale(3000f), 0.0001f)
     }
 }
