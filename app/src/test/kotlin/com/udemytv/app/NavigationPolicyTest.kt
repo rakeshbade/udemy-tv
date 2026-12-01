@@ -40,4 +40,17 @@ class NavigationPolicyTest {
         assertFalse(NavigationPolicy.isAllowedProtectedMediaOrigin("https://okta.com"))
         assertFalse(NavigationPolicy.isAllowedProtectedMediaOrigin(null))
     }
+
+    @Test
+    fun dpadPlayerControlsActivateOnlyInFullscreen() {
+        assertEquals(null, NavigationPolicy.resolveDpadPlayerAction(NavigationPolicy.DpadKey.LEFT, false))
+        assertEquals(null, NavigationPolicy.resolveDpadPlayerAction(NavigationPolicy.DpadKey.RIGHT, false))
+        assertEquals(null, NavigationPolicy.resolveDpadPlayerAction(NavigationPolicy.DpadKey.CENTER, false))
+        assertEquals(null, NavigationPolicy.resolveDpadPlayerAction(NavigationPolicy.DpadKey.OTHER, false))
+
+        assertEquals("rw", NavigationPolicy.resolveDpadPlayerAction(NavigationPolicy.DpadKey.LEFT, true))
+        assertEquals("ff", NavigationPolicy.resolveDpadPlayerAction(NavigationPolicy.DpadKey.RIGHT, true))
+        assertEquals("play_pause", NavigationPolicy.resolveDpadPlayerAction(NavigationPolicy.DpadKey.CENTER, true))
+        assertEquals(null, NavigationPolicy.resolveDpadPlayerAction(NavigationPolicy.DpadKey.OTHER, true))
+    }
 }

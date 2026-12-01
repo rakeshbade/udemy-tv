@@ -205,13 +205,16 @@ object PageCleanupScript {
             (function() {
               try {
                 var videos = document.querySelectorAll('video');
-                if (!videos || videos.length === 0) return;
+                if (!videos || videos.length === 0) return 'none';
                 var v = videos[0];
                 for (var i = 0; i < videos.length; i++) {
                   if (!videos[i].paused) { v = videos[i]; break; }
                 }
                 $op
-              } catch (e) {}
+                return v.paused ? 'paused' : 'playing';
+              } catch (e) {
+                return 'none';
+              }
             })();
         """.trimIndent()
     }

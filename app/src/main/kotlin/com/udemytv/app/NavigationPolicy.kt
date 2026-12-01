@@ -39,10 +39,15 @@ object NavigationPolicy {
         return host == "udemy.com" || host.endsWith(".udemy.com")
     }
 
+    enum class DpadKey {
+        LEFT,
+        RIGHT,
+        CENTER,
+        OTHER
+    }
+
     /**
      * Returns true when the current URL is a Udemy lecture/course player page.
-     * On these pages D-pad left/right/center should control video playback rather
-     * than moving the virtual cursor.
      */
     fun isLecturePage(url: String?): Boolean {
         if (url.isNullOrBlank()) return false
@@ -52,6 +57,21 @@ object NavigationPolicy {
             lower.contains("/learn/quiz/") ||
             lower.contains("/learn/practice/")
         )
+    }
+
+    /**
+     * Resolves a D-pad key to a video player action ("rw", "ff", "play_pause") only when
+     * the video is in fullscreen mode. Outside fullscreen, returns null so D-pad keys
+     * continue to drive the virtual cursor and click targets on the page.
+     */
+    fun resolveDpadPlayerAction(key: DpadKey, isFullscreen: Boolean): String? {
+        if (!isFullscreen) return null
+        return when (key) {
+            DpadKey.LEFT -> "rw"
+            DpadKey.RIGHT -> "ff"
+            DpadKey.CENTER -> "play_pause"
+            DpadKey.OTHER -> null
+        }
     }
 
     fun isAllowedProtectedMediaOrigin(origin: String?): Boolean {

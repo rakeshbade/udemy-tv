@@ -543,6 +543,7 @@ class MainActivity : Activity() {
                     callback?.onCustomViewHidden()
                     return
                 }
+                cursorOverlay.stopMoving()
                 customVideoView = view
                 customVideoCallback = callback
                 fullscreenContainer.removeAllViews()
@@ -672,35 +673,43 @@ class MainActivity : Activity() {
         return true
     }
 
+    private fun isVideoFullscreen(): Boolean {
+        return customVideoView != null && fullscreenContainer.visibility == View.VISIBLE
+    }
+
     /**
-     * Intercepts D-pad center/left/right as video player controls when a lecture page is
-     * loaded and a visible video element is detected (videoActiveState != "none").
+     * Intercepts D-pad center/left/right as video player controls only when video is in
+     * fullscreen mode so cursor navigation and clicking remain unobstructed on normal pages.
      *
-     * Key mapping:
+     * Key mapping (fullscreen only):
      *  - Center / OK  → play / pause toggle
      *  - D-pad Left   → rewind 10 s
      *  - D-pad Right  → fast-forward 10 s
-     *  - D-pad Up/Down → not intercepted (passed to cursor overlay for scrolling)
+     *  - D-pad Up/Down → not intercepted (passed to cursor overlay)
      *
      * Both ACTION_DOWN and ACTION_UP are consumed for the mapped keys so the cursor
      * overlay and WebView focus system do not also process them.
      */
     private fun handleDpadPlayerKey(event: KeyEvent): Boolean {
-        val url = activeWebView().url
-        if (!NavigationPolicy.isLecturePage(url)) return false
-        if (videoActiveState == "none") return false
-
-        val action = when (event.keyCode) {
-            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> "play_pause"
-            KeyEvent.KEYCODE_DPAD_LEFT -> "rw"
-            KeyEvent.KEYCODE_DPAD_RIGHT -> "ff"
-            else -> return false
+        val dpadKey = when (event.keyCode) {
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> NavigationPolicy.DpadKey.CENTER
+            KeyEvent.KEYCODE_DPAD_LEFT -> NavigationPolicy.DpadKey.LEFT
+            KeyEvent.KEYCODE_DPAD_RIGHT -> NavigationPolicy.DpadKey.RIGHT
+            else -> NavigationPolicy.DpadKey.OTHER
         }
+        val action = NavigationPolicy.resolveDpadPlayerAction(dpadKey, isVideoFullscreen())
+            ?: return false
 
         if (event.action == KeyEvent.ACTION_UP && event.repeatCount == 0) {
-            activeWebView().evaluateJavascript(PageCleanupScript.buildMediaKeyJs(action), null)
+            val previousState = videoActiveState
+            activeWebView().evaluateJavascript(PageCleanupScript.buildMediaKeyJs(action)) { raw ->
+                val state = raw?.trim()?.removeSurrounding("\"")
+                if (state == "playing" || state == "paused") {
+                    videoActiveState = state
+                }
+            }
             val label = when (action) {
-                "play_pause" -> if (videoActiveState == "playing") "⏸ Pause" else "▶ Play"
+                "play_pause" -> if (previousState == "playing") "⏸ Pause" else "▶ Play"
                 "rw" -> "⏪ −10 s"
                 "ff" -> "⏩ +10 s"
                 else -> action
